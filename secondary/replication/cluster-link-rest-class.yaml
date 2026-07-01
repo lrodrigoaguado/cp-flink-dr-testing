@@ -1,0 +1,16 @@
+# KafkaRestClass for the SECONDARY's own embedded Kafka REST API (plaintext, no
+# auth — RBAC/MDS are disabled). CFK uses this endpoint to create the Cluster
+# Link and its mirror topics on the destination (this) cluster.
+# Applied on the SECONDARY cluster.
+apiVersion: platform.confluent.io/v1beta1
+kind: KafkaRestClass
+metadata:
+  name: secondary-rest
+  namespace: confluent
+spec:
+  kafkaClusterRef:
+    name: kafka
+    namespace: confluent
+  kafkaRest:
+    endpoint: http://kafka.confluent.svc.cluster.local:8090
+    kafkaClusterID: "c2Vjb25kYXJ5RHJDbHN0cg"   # lets the operator resolve the cluster deterministically

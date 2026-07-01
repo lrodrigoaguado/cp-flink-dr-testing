@@ -1,0 +1,11 @@
+# Plaintext CMFRestClass — lets CFK manage FlinkEnvironments / FlinkApplications
+# against the local CMF over HTTP (no mTLS). CMF is installed with
+# cmf.sql.production=false, so no encryption key / certificates are required.
+apiVersion: platform.confluent.io/v1beta1
+kind: CMFRestClass
+metadata:
+  name: cmfrestclass
+  namespace: confluent
+spec:
+  cmfRest:
+    endpoint: http://cmf-service:80

@@ -1,0 +1,41 @@
+# Kafka Connect (PRIMARY only) — hosts the Datagen source connector that produces
+# the Avro `events` stream. Plaintext, single node. The datagen plugin is built on
+# demand from Confluent Hub. The secondary has no Connect (it generates nothing).
+apiVersion: platform.confluent.io/v1beta1
+kind: Connect
+metadata:
+  name: connect
+  namespace: confluent
+spec:
+  replicas: 1
+  image:
+    application: confluentinc/cp-server-connect:8.2.2
+    init: confluentinc/confluent-init-container:3.3.0
+  podTemplate:
+    resources:
+      limits: {memory: 2048Mi, cpu: 1000m}
+      requests: {memory: 1024Mi, cpu: 300m}
+    probe:
+      liveness:
+        initialDelaySeconds: 300
+      readiness:
+        initialDelaySeconds: 120
+  build:
+    type: onDemand
+    onDemand:
+      plugins:
+        confluentHub:
+          - name: kafka-connect-datagen
+            owner: confluentinc
+            version: 0.6.8
+  dependencies:
+    kafka:
+      bootstrapEndpoint: kafka.confluent.svc.cluster.local:9071
+    schemaRegistry:
+      url: http://schemaregistry.confluent.svc.cluster.local:8081
+  configOverrides:
+    server:
+      - sni.host.check.enabled=false
+      - offset.storage.replication.factor=1
+      - config.storage.replication.factor=1
+      - status.storage.replication.factor=1

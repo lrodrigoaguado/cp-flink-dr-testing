@@ -1,0 +1,23 @@
+# Schema Linking: replicate schemas PRIMARY -> SECONDARY (plaintext, no auth).
+#
+# >>> APPLY THIS ON THE PRIMARY CONTEXT (kubectl --context kind-primary) <<<
+# It is a SOURCE-side resource (a Schema Exporter on the primary's Schema
+# Registry that pushes to the secondary's Schema Registry at its NodePort).
+#
+# The minimal Flink job uses JSON, so this is NOT on the critical DR path — it is
+# included to demonstrate the schema half of CP DR and to support an Avro variant.
+apiVersion: platform.confluent.io/v1beta1
+kind: SchemaExporter
+metadata:
+  name: primary-to-secondary
+  namespace: confluent
+spec:
+  contextType: NONE
+  subjects:
+    - "*"
+  sourceCluster:
+    schemaRegistryRest:
+      endpoint: http://schemaregistry.confluent.svc.cluster.local:8081
+  destinationCluster:
+    schemaRegistryRest:
+      endpoint: http://secondary-control-plane:30181

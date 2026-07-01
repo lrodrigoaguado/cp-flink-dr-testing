@@ -1,0 +1,26 @@
+# Datagen source connector (PRIMARY) — produces Avro `events` and registers the
+# `events-value` subject in the primary Schema Registry. Key = userid (string),
+# value = Avro {userid, amount}. This is the realistic, C3-visible data source.
+apiVersion: platform.confluent.io/v1beta1
+kind: Connector
+metadata:
+  name: datagen-events
+  namespace: confluent
+spec:
+  class: "io.confluent.kafka.connect.datagen.DatagenConnector"
+  taskMax: 1
+  configs:
+    kafka.topic: "events"
+    max.interval: "500"
+    iterations: "-1"
+    schema.string: |
+      {"type":"record","name":"Event","namespace":"io.confluent.dr","fields":[
+        {"name":"userid","type":{"type":"string","arg.properties":{"regex":"user-[0-9]"}}},
+        {"name":"amount","type":{"type":"int","arg.properties":{"range":{"min":0,"max":100}}}}
+      ]}
+    schema.keyfield: "userid"
+    key.converter: "org.apache.kafka.connect.storage.StringConverter"
+    value.converter: "io.confluent.connect.avro.AvroConverter"
+    value.converter.schema.registry.url: "http://schemaregistry.confluent.svc.cluster.local:8081"
+  connectClusterRef:
+    name: connect

@@ -1,0 +1,17 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: primary
+# Single-node cluster. NodePorts are published to the host (300xx range) so that
+# host-side CLIs can reach the cluster via primary-control-plane:<port> (see the
+# /etc/hosts entries added by run_all.sh). Cross-cluster traffic (the secondary's
+# Cluster Link reading from here) does NOT use these host mappings — it reaches
+# primary-control-plane:30092 directly over the shared docker network "kind-shared".
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30081   # Schema Registry (external nodePort)
+        hostPort: 30081
+      - containerPort: 30092   # Kafka external listener — bootstrap
+        hostPort: 30092
+      - containerPort: 30093   # Kafka external listener — broker-0
+        hostPort: 30093

@@ -1,0 +1,15 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: secondary
+# Standby cluster. Disjoint NodePort range (301xx) so the two clusters never
+# collide on host ports. Reached cross-cluster as secondary-control-plane:<port>
+# over the shared docker network "kind-shared" (used for failback / reverse link).
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30181   # Schema Registry (external nodePort)
+        hostPort: 30181
+      - containerPort: 30192   # Kafka external listener — bootstrap
+        hostPort: 30192
+      - containerPort: 30193   # Kafka external listener — broker-0
+        hostPort: 30193

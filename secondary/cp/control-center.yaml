@@ -1,0 +1,43 @@
+# Control Center next-gen (SECONDARY), plaintext. Same as the primary's but with
+# no Connect dependency (the secondary generates no data). Its most useful views
+# for the demo: the incoming mirror topic `events`, the imported schemas (Schema
+# Linking), and — after a failover — the restored Flink job appearing here.
+apiVersion: platform.confluent.io/v1beta1
+kind: ControlCenter
+metadata:
+  name: controlcenter-ng
+  namespace: confluent
+spec:
+  replicas: 1
+  image:
+    application: confluentinc/cp-enterprise-control-center-next-gen:2.5.1
+    init: confluentinc/confluent-init-container:3.3.0
+  dataVolumeCapacity: 10Gi
+  podTemplate:
+    resources:
+      limits: {memory: 2048Mi, cpu: 600m}
+      requests: {memory: 1024Mi, cpu: 200m}
+  dependencies:
+    schemaRegistry:
+      url: http://schemaregistry.confluent.svc.cluster.local:8081
+    kafka:
+      bootstrapEndpoint: kafka.confluent.svc.cluster.local:9071
+    prometheusClient:
+      url: http://controlcenter-ng.confluent.svc.cluster.local:9090
+    alertManagerClient:
+      url: http://controlcenter-ng.confluent.svc.cluster.local:9093
+  services:
+    prometheus:
+      image: confluentinc/cp-enterprise-prometheus:2.5.1
+      pvc:
+        dataVolumeCapacity: 10Gi
+    alertmanager:
+      image: confluentinc/cp-enterprise-alertmanager:2.5.1
+  configOverrides:
+    server:
+      - sni.host.check.enabled=false
+      - confluent.controlcenter.internal.topics.replication=1
+      - confluent.controlcenter.command.topic.replication=1
+      - confluent.metrics.topic.replication=1
+      - confluent.controlcenter.cmf.enable=True
+      - confluent.controlcenter.cmf.url=http://cmf-service:80

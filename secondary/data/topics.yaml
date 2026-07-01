@@ -1,0 +1,20 @@
+# Topics on the SECONDARY cluster.
+#
+# NOTE: `events` is NOT declared here — it is created automatically as a
+# read-only MIRROR topic by the Cluster Link (see secondary/replication/).
+# Only the writable OUTPUT topic is pre-created so the restored Flink job has
+# somewhere to write after a failover (design weakness W9: link inputs only).
+---
+apiVersion: platform.confluent.io/v1beta1
+kind: KafkaTopic
+metadata:
+  name: event-aggregates
+  namespace: confluent
+spec:
+  kafkaClusterRef:
+    name: kafka
+    namespace: confluent
+  replicas: 1
+  partitionCount: 3
+  configs:
+    cleanup.policy: "compact"

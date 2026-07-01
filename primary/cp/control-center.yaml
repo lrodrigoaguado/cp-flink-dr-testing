@@ -1,0 +1,47 @@
+# Control Center next-gen (PRIMARY), plaintext. C3-ng is metrics-first: it ships
+# its own Prometheus + Alertmanager and reads the telemetry the brokers push
+# (see cp/kafka.yaml). Shows topics, schemas, the Cluster Link + mirror lag, the
+# Connect/Datagen connector, and the embedded Apache Flink dashboard (via CMF).
+apiVersion: platform.confluent.io/v1beta1
+kind: ControlCenter
+metadata:
+  name: controlcenter-ng
+  namespace: confluent
+spec:
+  replicas: 1
+  image:
+    application: confluentinc/cp-enterprise-control-center-next-gen:2.5.1
+    init: confluentinc/confluent-init-container:3.3.0
+  dataVolumeCapacity: 10Gi
+  podTemplate:
+    resources:
+      limits: {memory: 2048Mi, cpu: 600m}
+      requests: {memory: 1024Mi, cpu: 200m}
+  dependencies:
+    schemaRegistry:
+      url: http://schemaregistry.confluent.svc.cluster.local:8081
+    kafka:
+      bootstrapEndpoint: kafka.confluent.svc.cluster.local:9071
+    connect:
+      - name: connect
+        url: http://connect.confluent.svc.cluster.local:8083
+    prometheusClient:
+      url: http://controlcenter-ng.confluent.svc.cluster.local:9090
+    alertManagerClient:
+      url: http://controlcenter-ng.confluent.svc.cluster.local:9093
+  services:
+    prometheus:
+      image: confluentinc/cp-enterprise-prometheus:2.5.1
+      pvc:
+        dataVolumeCapacity: 10Gi
+    alertmanager:
+      image: confluentinc/cp-enterprise-alertmanager:2.5.1
+  configOverrides:
+    server:
+      - sni.host.check.enabled=false
+      - confluent.controlcenter.internal.topics.replication=1
+      - confluent.controlcenter.command.topic.replication=1
+      - confluent.metrics.topic.replication=1
+      # CMF/Flink integration (plaintext HTTP — no truststores).
+      - confluent.controlcenter.cmf.enable=True
+      - confluent.controlcenter.cmf.url=http://cmf-service:80

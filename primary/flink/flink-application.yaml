@@ -1,0 +1,50 @@
+# PRIMARY FlinkApplication — the RUNNING stateful job.
+# Plaintext Kafka + JSON, so the SQL needs no truststores. Checkpoints and
+# savepoints go to the shared MinIO bucket; RETAIN_ON_CANCELLATION keeps the
+# last checkpoint as a valid cross-cluster restore point (design weakness W7).
+apiVersion: platform.confluent.io/v1beta1
+kind: FlinkApplication
+metadata:
+  name: flink-app
+  namespace: confluent
+spec:
+  flinkEnvironment: flink-env
+  image: flink-sql-runner-example
+  imagePullPolicy: Never            # image is side-loaded into kind, never pulled
+  flinkVersion: v2_1
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "2"
+    taskmanager.memory.process.size: "2048m"
+    jobmanager.memory.process.size: "1024m"
+    taskmanager.memory.managed.fraction: "0.4"
+    # --- Checkpointing & savepoints to the shared MinIO object store (s3a) ---
+    execution.checkpointing.interval: "10s"
+    execution.checkpointing.mode: "EXACTLY_ONCE"
+    execution.checkpointing.externalized-checkpoint-retention: "RETAIN_ON_CANCELLATION"
+    state.checkpoints.dir: "s3a://flink/checkpoints"
+    state.savepoints.dir: "s3a://flink/savepoints"
+    state.checkpoints.num-retained: "5"
+    s3.endpoint: "http://host.docker.internal:9000"
+    s3.path.style.access: "true"
+    s3.access-key: "minioadmin"
+    s3.secret-key: "minioadmin"
+  serviceAccount: flink
+  jobManager:
+    resource:
+      memory: 1024m
+      cpu: 500m
+  taskManager:
+    resource:
+      memory: 2048m
+      cpu: 1000m
+    replicas: 1
+  job:
+    jarURI: local:///opt/flink/usrlib/sql-runner.jar
+    args:
+      - "/opt/flink/usrlib/sql-scripts/dr-job.sql"
+    state: running
+    parallelism: 2
+    upgradeMode: savepoint
+  cmfRestClassRef:
+    name: cmfrestclass
+    namespace: confluent
