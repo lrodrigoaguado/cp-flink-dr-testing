@@ -1,7 +1,10 @@
-# SECONDARY FlinkApplication — the FAILOVER target. NOT applied during normal
-# operation (the standby runs only the operator + idle CMF). scripts/failover.sh
-# applies this after injecting job.initialSavepointPath with the latest snapshot
-# found in the shared MinIO bucket.
+# SECONDARY FlinkApplication (Job 1) — the FAILOVER target. NOT applied during
+# normal operation (the standby's CMF is dormant). scripts/failover-takeover.sh applies this
+# AFTER activating the secondary CMF; because that CMF shares the same Postgres
+# catalog as the primary, it already holds flink-app's last savepoint RECORD — but
+# the script still reads that record and writes the raw path into this CR's
+# job.initialSavepointPath (below) before applying it, since that's what the
+# operator actually restores from on this CR's first deployment.
 #
 # It is byte-for-byte the same job (same image, same SQL) as the primary, so the
 # restored state is compatible. It reads the Cluster-Linked `events` mirror at the
@@ -32,6 +35,11 @@ spec:
     s3.path.style.access: "true"
     s3.access-key: "minioadmin"
     s3.secret-key: "minioadmin"
+    # --- JobManager High Availability (Kubernetes-native) --- same shared MinIO
+    # bucket + flink/ha dir as the primary (s3a). After failover this gives the
+    # restored job JobManager-crash resiliency on the secondary too.
+    high-availability.type: "kubernetes"
+    high-availability.storageDir: "s3a://flink/ha"
   serviceAccount: flink
   jobManager:
     resource:
@@ -49,7 +57,10 @@ spec:
     state: running
     parallelism: 2
     upgradeMode: savepoint
-    # >>> failover.sh injects this with the latest checkpoint/savepoint path <<<
+    # No initialSavepointPath here: scripts/failover-takeover.sh injects it at apply
+    # time, read from the savepoint recorded in the SHARED catalog (see the header
+    # comment above). BREAK-GLASS ONLY — if the shared DB is unavailable, uncomment
+    # and point at a raw snapshot in the shared MinIO bucket instead:
     # initialSavepointPath: "s3a://flink/savepoints/savepoint-xxxx"
     # allowNonRestoredState: false
   cmfRestClassRef:

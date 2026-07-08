@@ -1,7 +1,9 @@
-# Control Center next-gen (SECONDARY), plaintext. Same as the primary's but with
-# no Connect dependency (the secondary generates no data). Its most useful views
-# for the demo: the incoming mirror topic `events`, the imported schemas (Schema
-# Linking), and — after a failover — the restored Flink job appearing here.
+# Control Center next-gen (SECONDARY), plaintext. Same as the primary's, including
+# the Connect dependency: the secondary runs an idle Connect that a failover turns
+# into the live data source (datagen), so C3 must know its REST endpoint to display
+# the Connect cluster + connector. Its most useful views for the demo: the `events`
+# topic, the imported schemas (Schema Linking), and — after a failover — the restored
+# Flink job and the now-active datagen connector appearing here.
 apiVersion: platform.confluent.io/v1beta1
 kind: ControlCenter
 metadata:
@@ -22,6 +24,9 @@ spec:
       url: http://schemaregistry.confluent.svc.cluster.local:8081
     kafka:
       bootstrapEndpoint: kafka.confluent.svc.cluster.local:9071
+    connect:
+      - name: connect
+        url: http://connect.confluent.svc.cluster.local:8083
     prometheusClient:
       url: http://controlcenter-ng.confluent.svc.cluster.local:9090
     alertManagerClient:

@@ -7,7 +7,7 @@
 -- Avro puts Schema Registry on the CRITICAL DR path: after failover the secondary
 -- can only deserialize the mirrored `events` if `events-value` was replicated to
 -- its Schema Registry (by Schema Linking) with the SAME schema id. That dependency
--- is the whole point of the schema half of the demo (design weakness W3).
+-- is the whole point of the schema half of the demo.
 --
 -- Plaintext everywhere, so the connector options stay short (no truststores).
 

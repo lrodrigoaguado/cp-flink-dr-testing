@@ -1,11 +1,11 @@
 # Destination-initiated Cluster Link: SECONDARY pulls topic data from PRIMARY.
 # Plaintext, no auth/TLS. The source bootstrap is the primary's external listener
 # advertised as the kind container name, reachable over the shared docker network
-# (kind-shared) thanks to the CoreDNS hosts entry run_all.sh installs.
+# (kind-shared) thanks to the CoreDNS hosts entry deploy-secondary.sh installs.
 #
 # Cluster Linking is OFFSET-PRESERVING — the mirror topic keeps the same offsets
 # as the source, which is exactly what lets a restored Flink savepoint resume at
-# the right position on the secondary (design weakness W2).
+# the right position on the secondary.
 #
 # Applied on the SECONDARY cluster.
 apiVersion: platform.confluent.io/v1beta1
@@ -22,7 +22,7 @@ spec:
     bootstrapEndpoint: primary-control-plane:30092
     clusterID: "cHJpbWFyeURyQ2x1c3Rlcg"
   mirrorTopics:
-    - name: events            # input stream only; output stays writable on the secondary (W9)
+    - name: events            # input stream only; output stays writable on the secondary
   # Flink stores its source offsets inside the savepoint, not in Kafka consumer
   # groups, so consumer-offset sync is unnecessary here and is left disabled.
   configs:

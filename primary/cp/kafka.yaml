@@ -74,6 +74,9 @@ spec:
       - confluent.tier.metadata.replication.factor=1
       - confluent.security.event.logger.exporter.kafka.topic.replicas=1
       - confluent.balancer.enable=false
+      # Flink's exactly-once SQL Kafka sinks open transactions with a timeout larger
+      # than the broker's 15-min default; raise the ceiling so their producers init.
+      - transaction.max.timeout.ms=3600000
       # Enable Cluster Linking on this broker (it is the link SOURCE).
       - confluent.cluster.link.enable=true
       - confluent.cluster.link.metadata.topic.replication.factor=1

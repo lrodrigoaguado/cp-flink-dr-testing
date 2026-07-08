@@ -1,0 +1,71 @@
+# Automatic PERIODIC savepoints for the FlinkApplication — the low-RPO / low-cost balance.
+#
+# CMF has no built-in "periodic savepoint" feature, so we schedule one. Checkpoints
+# already run every 10s (cheap, retained) and bound the RPO too, but failover restores
+# from the shared catalog's latest recorded SAVEPOINT specifically, so this CronJob
+# keeps that savepoint fresh on a schedule.
+#
+# It runs in BOTH clusters. Only the ACTIVE cluster has a running job, so on the
+# dormant standby the trigger simply no-ops — and after a failover the (now active)
+# secondary's CronJob takes over, keeping a recent recovery point on the new active side.
+#
+# Tune the cadence via `schedule` below (every 5 min = balance resources vs RPO).
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: savepoint-trigger
+  namespace: confluent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: savepoint-trigger
+  namespace: confluent
+rules:
+  - apiGroups: ["platform.confluent.io"]
+    resources: ["flinkapplications"]
+    verbs: ["get", "list", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: savepoint-trigger
+  namespace: confluent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: savepoint-trigger
+subjects:
+  - kind: ServiceAccount
+    name: savepoint-trigger
+    namespace: confluent
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: savepoint-trigger
+  namespace: confluent
+spec:
+  schedule: "*/5 * * * *"        # every 5 minutes — the RPO/cost balance; tune here
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: savepoint-trigger
+          restartPolicy: Never
+          containers:
+            - name: trigger
+              image: alpine/k8s:1.29.4      # bundles kubectl + curl
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  NONCE=$(date +%s)
+                  echo "Bumping savepointTriggerNonce=$NONCE on FlinkApplication flink-app"
+                  kubectl -n confluent patch flinkapplication flink-app --type merge \
+                    -p "{\"spec\":{\"job\":{\"savepointTriggerNonce\":$NONCE}}}" \
+                    || echo "flink-app not here (dormant standby) — skipping"

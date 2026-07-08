@@ -1,0 +1,49 @@
+# Kafka Connect (SECONDARY) — an IDLE standby data source.
+#
+# The secondary deploys the SAME Connect (with the datagen plugin) as the primary,
+# but runs it EMPTY at rest: no connector is created here in steady state, so it
+# produces nothing while the primary is the active site. Its only job is to be
+# READY — the onDemand plugin build is done now so that a FAILOVER can create the
+# datagen connector and have data flowing in seconds (see scripts/failover-takeover.sh).
+#
+# Why run it idle instead of scaled to 0: CFK builds the datagen plugin from
+# Confluent Hub as an init step when the Connect POD starts, so it cannot be
+# pre-baked at 0 replicas — keeping one idle replica is what makes failover fast.
+apiVersion: platform.confluent.io/v1beta1
+kind: Connect
+metadata:
+  name: connect
+  namespace: confluent
+spec:
+  replicas: 1
+  image:
+    application: confluentinc/cp-server-connect:8.2.2
+    init: confluentinc/confluent-init-container:3.3.0
+  podTemplate:
+    resources:
+      limits: {memory: 2048Mi, cpu: 1000m}
+      requests: {memory: 1024Mi, cpu: 300m}
+    probe:
+      liveness:
+        initialDelaySeconds: 300
+      readiness:
+        initialDelaySeconds: 120
+  build:
+    type: onDemand
+    onDemand:
+      plugins:
+        confluentHub:
+          - name: kafka-connect-datagen
+            owner: confluentinc
+            version: 0.6.8
+  dependencies:
+    kafka:
+      bootstrapEndpoint: kafka.confluent.svc.cluster.local:9071
+    schemaRegistry:
+      url: http://schemaregistry.confluent.svc.cluster.local:8081
+  configOverrides:
+    server:
+      - sni.host.check.enabled=false
+      - offset.storage.replication.factor=1
+      - config.storage.replication.factor=1
+      - status.storage.replication.factor=1

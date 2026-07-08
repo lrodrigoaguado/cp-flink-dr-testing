@@ -1,7 +1,3 @@
-# PRIMARY FlinkApplication — the RUNNING stateful job.
-# Plaintext Kafka + JSON, so the SQL needs no truststores. Checkpoints and
-# savepoints go to the shared MinIO bucket; RETAIN_ON_CANCELLATION keeps the
-# last checkpoint as a valid cross-cluster restore point (design weakness W7).
 apiVersion: platform.confluent.io/v1beta1
 kind: FlinkApplication
 metadata:
@@ -28,6 +24,8 @@ spec:
     s3.path.style.access: "true"
     s3.access-key: "minioadmin"
     s3.secret-key: "minioadmin"
+    high-availability.type: "kubernetes"
+    high-availability.storageDir: "s3a://flink/ha"
   serviceAccount: flink
   jobManager:
     resource:

@@ -1,153 +1,206 @@
 #!/usr/bin/env bash
-# Shared helpers for the CP Flink DR demo. Sourced by run_all.sh / failover.sh.
-# Every kubectl/helm call is context-aware because there are TWO clusters.
-
-log()  { echo "[dr] $*"; }
-err()  { echo "[dr][ERROR] $*" >&2; }
-
-require_cmd() { command -v "$1" >/dev/null 2>&1 || { err "Required command not found: $1"; exit 1; }; }
-
-# Check required CLIs are present and register/refresh the Confluent helm repo.
-preflight_tools() {
-  for c in "$@"; do require_cmd "$c"; done
-  helm repo add confluentinc https://packages.confluent.io/helm >/dev/null 2>&1 || true
-  helm repo update >/dev/null 2>&1
-}
-
-# ── Narration helpers ────────────────────────────────────────────────────────
-# The staged deploy scripts explain themselves as they run: a banner per stage,
-# a "what was deployed" (✓) list, and DR-relevant config (★) with its rationale.
-banner()   { echo; printf '═%.0s' {1..76}; echo; echo "  $*"; printf '═%.0s' {1..76}; echo; }
-subhead()  { echo; echo "▸ $*"; }
-deployed() { echo "   ✓ $*"; }
-drcfg()    { echo "   ★ DR-relevant │ $*"; }
-because()  { echo "       ↳ why │ $*"; }
-info()     { echo "   • $*"; }
-
-# kubectl/helm pinned to a context: kc <ctx> <args...> ; helmc <ctx> <args...>
-kc()    { kubectl --context "$1" "${@:2}"; }
-helmc() { helm --kube-context "$1" "${@:2}"; }
 
 # Wait until every pod in a namespace is Ready (after at least one appears).
 wait_all_ready() {
-  local ctx="$1" ns="$2" timeout="${3:-900s}"
-  local secs="${timeout%s}"; local start; start=$(date +%s)
-  while :; do
-    local n; n=$(kc "$ctx" -n "$ns" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')
-    [[ "${n:-0}" -gt 0 ]] && break
-    (( $(date +%s) - start > secs )) && { err "[$ctx] no pods appeared in $ns"; return 1; }
+  local ctx="$1"
+  local ns="$2"
+  local timeout="${3:-900s}"
+  local secs="${timeout%s}"
+  local start
+  start=$(date +%s)
+
+  # First wait for at least one pod to show up, otherwise "wait --all" returns
+  # immediately with nothing to wait for.
+  while true; do
+    local n
+    n=$(kubectl --context "$ctx" -n "$ns" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    if [[ "${n:-0}" -gt 0 ]]; then
+      break
+    fi
+    if (( $(date +%s) - start > secs )); then
+      echo "[ERROR] [$ctx] no pods appeared in $ns" >&2
+      return 1
+    fi
     sleep 3
   done
-  kc "$ctx" -n "$ns" wait --for=condition=Ready pod --all --timeout="$timeout" || {
-    err "[$ctx] pods not Ready in $ns"; kc "$ctx" -n "$ns" get pods; return 1; }
+
+  if ! kubectl --context "$ctx" -n "$ns" wait --for=condition=Ready pod --all --timeout="$timeout"; then
+    echo "[ERROR] [$ctx] pods not Ready in $ns" >&2
+    kubectl --context "$ctx" -n "$ns" get pods
+    return 1
+  fi
 }
 
-# Wait for a named Deployment rollout.
-wait_rollout() { kc "$1" -n "$2" rollout status "deployment/$3" --timeout="${4:-300s}"; }
+# "kind load docker-image" with retries. It is flaky on Docker Desktop's
+# containerd image store (intermittent "server misbehaving"; and it cannot
+# import multi-arch registry images). Returns non-zero if all three tries fail.
+kind_load_retry() {
+  local image="$1"
+  local cluster="$2"
+  local n
+  for n in 1 2 3; do
+    if kind load docker-image "$image" --name "$cluster" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
 
-# Wait until a Service endpoint has at least one address.
-wait_endpoints() {
-  local ctx="$1" ns="$2" name="$3" secs="${4:-180}"; local start; start=$(date +%s)
-  while :; do
-    local ips; ips=$(kc "$ctx" -n "$ns" get endpoints "$name" -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)
-    [[ -n "$ips" ]] && { log "[$ctx] endpoints $ns/$name ready"; return 0; }
-    (( $(date +%s) - start > secs )) && { err "[$ctx] timeout waiting for endpoints $ns/$name"; return 1; }
+# Build the shared Flink SQL job image (mvn package + docker build). Done in a
+# subshell so the "cd" does not leak back to the caller.
+build_flink_image() {
+  echo "Building Flink SQL runner image"
+  (
+    cd "${REPO_DIR}/flink-sql/flink-sql-runner-example" || exit 1
+    mvn -q clean package -DskipTests || exit 1
+    DOCKER_BUILDKIT=1 docker build . -t flink-sql-runner-example:latest || exit 1
+  ) || return 1
+}
+
+# Install cert-manager + Flink operator + CMF on a context. CMF is backed by the
+# SHARED external Postgres (the metadata-replication backbone) with secret
+# encryption enabled.
+#   $1 = context
+#   $2 = metadataSync (default true): the primary syncs/deploys apps from the
+#        catalog on startup; the secondary is installed with metadataSync=false
+#        so it stays inert (avoids install-time split-brain) before it is scaled to 0.
+install_flink_stack() {
+  local ctx="$1"
+  local metadata_sync="${2:-true}"
+  local cluster="${1#kind-}"
+
+  echo "[$ctx] Installing cert-manager ${CERT_MANAGER_VERSION}"
+  kubectl --context "$ctx" apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
+
+  # Wait for the cert-manager webhook to have an endpoint before continuing.
+  echo "[$ctx] Waiting for the cert-manager webhook to be reachable..."
+  local start ips
+  start=$(date +%s)
+  while true; do
+    ips=$(kubectl --context "$ctx" -n cert-manager get endpoints cert-manager-webhook -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)
+    if [[ -n "$ips" ]]; then
+      echo "[$ctx] cert-manager webhook is ready"
+      break
+    fi
+    if (( $(date +%s) - start > 240 )); then
+      echo "[ERROR] [$ctx] timeout waiting for the cert-manager webhook endpoint" >&2
+      return 1
+    fi
     sleep 4
   done
+
+  # Pre-load the operator + CMF images into the kind node (in-cluster pulls are
+  # flaky on Docker Desktop). Non-fatal: if the side-load fails the kubelet pulls
+  # the correct single-arch image from the registry itself.
+  echo "[$ctx] Pre-loading the Flink operator + CMF images"
+  local image
+  for image in "$FLINK_OPERATOR_IMAGE" "$CMF_IMAGE"; do
+    docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image" >/dev/null 2>&1 || true
+    if kind_load_retry "$image" "$cluster"; then
+      echo "   preloaded $image into '$cluster'"
+    else
+      echo "   could not side-load $image into '$cluster' (kubelet will pull it from the registry)"
+    fi
+  done
+
+  echo "[$ctx] Installing the Flink Kubernetes Operator ${FLINK_OPERATOR_VERSION}"
+  helm --kube-context "$ctx" upgrade --install cp-flink-kubernetes-operator confluentinc/flink-kubernetes-operator \
+    --version "$FLINK_OPERATOR_VERSION" --namespace "$CONFLUENT_NS" --set watchNamespaces="{${CONFLUENT_NS}}" >/dev/null
+
+  # CMF needs two secrets when it is backed by the shared external Postgres:
+  #   cmf-db  -> the DB password
+  #   cmf-enc -> the AES encryption key. This one MUST be identical in both
+  #              clusters and is immutable once set, because both CMFs decrypt
+  #              secrets stored in the SHARED database.
+  echo "[$ctx] Creating the CMF secrets (cmf-db + cmf-enc)"
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" create secret generic cmf-db \
+    --from-literal=password="$CMF_DB_PASSWORD" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" create secret generic cmf-enc \
+    --from-literal=key="$CMF_ENCRYPTION_KEY" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
+
+  echo "[$ctx] Installing CMF ${CMF_VERSION} on shared Postgres (${POSTGRES_JDBC_HOST}:${POSTGRES_PORT}/${CMF_DB_NAME}, metadataSync=${metadata_sync})"
+  helm --kube-context "$ctx" upgrade --install cmf confluentinc/confluent-manager-for-apache-flink \
+    --version "$CMF_VERSION" --namespace "$CONFLUENT_NS" \
+    --set cmf.k8s.metadataSync="$metadata_sync" \
+    --set cmf.database.type=jdbc \
+    --set cmf.database.jdbc.engine=postgresql \
+    --set cmf.database.jdbc.url="$POSTGRES_JDBC_HOST" \
+    --set cmf.database.jdbc.port="$POSTGRES_PORT" \
+    --set cmf.database.jdbc.database="$CMF_DB_NAME" \
+    --set cmf.database.jdbc.user="$CMF_DB_USER" \
+    --set cmf.database.jdbc.password.kubernetesSecretName=cmf-db \
+    --set cmf.database.jdbc.password.kubernetesSecretProperty=password \
+    --set encryption.enabled=true \
+    --set encryption.key.kubernetesSecretName=cmf-enc \
+    --set encryption.key.kubernetesSecretProperty=key >/dev/null
+
+  wait_all_ready "$ctx" "$CONFLUENT_NS" 600s
 }
 
-# kind-shared IP of a control-plane container.
-shared_ip() { docker inspect "$1" --format "{{(index .NetworkSettings.Networks \"${SHARED_NETWORK}\").IPAddress}}"; }
-
 # Patch a cluster's CoreDNS so pods resolve BOTH peer container names to their
-# kind-shared IPs (required for cross-cluster Cluster/Schema Linking — see
-# demo_adaptation.md W6). Idempotent.
+# kind-shared IPs (required for cross-cluster Cluster/Schema Linking). Idempotent.
 patch_coredns() {
-  local ctx="$1" pip="$2" sip="$3"
-  local cur; cur=$(kc "$ctx" -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')
-  if grep -q "control-plane" <<<"$cur"; then log "[$ctx] CoreDNS already patched"; return 0; fi
+  local ctx="$1"
+  local pip="$2"
+  local sip="$3"
+  local cur
+  cur=$(kubectl --context "$ctx" -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')
+  if grep -q "control-plane" <<<"$cur"; then
+    echo "[$ctx] CoreDNS already patched"
+    return 0
+  fi
   local block="    hosts {
        ${pip} ${PRIMARY_CLUSTER}-control-plane
        ${sip} ${SECONDARY_CLUSTER}-control-plane
        fallthrough
     }"
-  local new; new=$(printf '%s\n' "$cur" | sed "/:53 {/a\\
+  local new
+  new=$(printf '%s\n' "$cur" | sed "/:53 {/a\\
 $(printf '%s' "$block" | sed 's/$/\\/')")
-  kc "$ctx" -n kube-system create configmap coredns --from-literal=Corefile="$new" \
-     --dry-run=client -o yaml | kc "$ctx" -n kube-system apply -f - >/dev/null
-  kc "$ctx" -n kube-system rollout restart deployment coredns >/dev/null
-  kc "$ctx" -n kube-system rollout status deployment coredns --timeout=120s >/dev/null
-  log "[$ctx] CoreDNS patched with peer host entries"
+  kubectl --context "$ctx" -n kube-system create configmap coredns --from-literal=Corefile="$new" \
+     --dry-run=client -o yaml | kubectl --context "$ctx" -n kube-system apply -f - >/dev/null
+  kubectl --context "$ctx" -n kube-system rollout restart deployment coredns >/dev/null
+  kubectl --context "$ctx" -n kube-system rollout status deployment coredns --timeout=120s >/dev/null
+  echo "[$ctx] CoreDNS patched with peer host entries"
 }
 
-# Add a 127.0.0.1 /etc/hosts entry (for host-side CLI access via NodePorts).
-ensure_host_entry() {
-  local host="$1"
-  grep -qE "^[[:space:]]*127\.0\.0\.1[[:space:]]+${host}([[:space:]]|$)" /etc/hosts && return 0
-  log "Adding /etc/hosts entry for $host -> 127.0.0.1 (sudo)"
-  echo "127.0.0.1    ${host}" | sudo tee -a /etc/hosts >/dev/null \
-    || err "Could not edit /etc/hosts; add '127.0.0.1 ${host}' manually."
+# Run the minio "mc" client against the shared MinIO. The minio/mc image has no
+# shell/grep/awk, so it runs mc only; parse the output on the host. The alias
+# "local" comes from the MC_HOST_local env var.
+MC() {
+  docker run --rm --network cp-flink-services-net \
+    -e MC_HOST_local="http://minioadmin:minioadmin@minio:9000" \
+    minio/mc:RELEASE.2025-08-13T08-35-41Z "$@"
 }
-
-# Create the shared docker network that joins both kind clusters (idempotent).
-ensure_shared_network() {
-  docker network create "$SHARED_NETWORK" >/dev/null 2>&1 \
-    && log "created docker network $SHARED_NETWORK" \
-    || log "docker network $SHARED_NETWORK already exists"
-}
-
-# Create one kind cluster (if absent) and attach its control-plane to the shared
-# network so the peer cluster can reach it (idempotent).
-ensure_kind_cluster() {
-  local cluster="$1" cfg="$2"
-  if kind get clusters 2>/dev/null | grep -qx "$cluster"; then
-    log "kind cluster '$cluster' already exists"
-  else
-    kind create cluster --name "$cluster" --image "$KIND_NODE_IMAGE" --config "$cfg"
-  fi
-  docker network connect "$SHARED_NETWORK" "${cluster}-control-plane" 2>/dev/null \
-    || log "${cluster}-control-plane already on $SHARED_NETWORK"
-}
-
-# Install the CFK operator + the minimal CP stack (KRaft + Kafka + SR) on a context.
-cp_up() {
-  local ctx="$1" dir="$2"
-  kc "$ctx" create namespace "$CONFLUENT_NS" --dry-run=client -o yaml | kc "$ctx" apply -f - >/dev/null
-  helmc "$ctx" upgrade --install operator confluentinc/confluent-for-kubernetes \
-    --version "$CFK_OPERATOR_VERSION" --namespace "$CONFLUENT_NS" >/dev/null
-  wait_rollout "$ctx" "$CONFLUENT_NS" confluent-operator 300s
-  kc "$ctx" apply -f "${REPO_DIR}/${dir}/cp/kafka.yaml"
-  wait_all_ready "$ctx" "$CONFLUENT_NS" 900s
-}
-
-# Build the shared Flink SQL job image (mvn package + docker build).
-build_flink_image() {
-  log "Building Flink SQL runner image"
-  ( cd "${REPO_DIR}/flink-sql/flink-sql-runner-example" \
-      && mvn -q clean package -DskipTests \
-      && DOCKER_BUILDKIT=1 docker build . -t flink-sql-runner-example:latest ) || return 1
-}
-
-# Load the shared image into one kind cluster, building it first if it is missing.
-load_flink_image() {
-  local cluster="$1"
-  docker image inspect flink-sql-runner-example:latest >/dev/null 2>&1 || build_flink_image
-  log "Loading flink-sql-runner-example:latest into kind cluster '$cluster'"
-  kind load docker-image flink-sql-runner-example:latest --name "$cluster"
-}
-
-# mc against the shared MinIO. The minio/mc image has no shell/grep/awk, so it
-# runs mc only; parse the output host-side. Alias comes from the MC_HOST env var.
-MC() { docker run --rm --network cp-flink-minio-net \
-        -e MC_HOST_local="http://minioadmin:minioadmin@minio:9000" \
-        minio/mc:RELEASE.2025-08-13T08-35-41Z "$@"; }
 
 # Sum of end offsets across all partitions of a topic (records present).
 # Cap the tool's heap so the extra JVM never OOM-kills the broker pod.
 topic_end_offsets() {
-  local ctx="$1" topic="$2"
-  kc "$ctx" -n "$CONFLUENT_NS" exec kafka-0 -c kafka -- bash -lc \
+  local ctx="$1"
+  local topic="$2"
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" exec kafka-0 -c kafka -- bash -lc \
     "KAFKA_HEAP_OPTS=-Xmx128m kafka-get-offsets --bootstrap-server localhost:9071 --topic '$topic' --time -1 2>/dev/null | awk -F: '{s+=\$3} END{print s+0}'" 2>/dev/null
+}
+
+# Latest schema version JSON for a subject (id + version + schema).
+schema_latest() {
+  local ctx="$1"
+  local subject="$2"
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" exec schemaregistry-0 -- bash -lc \
+    "curl -s localhost:8081/subjects/'$subject'/versions/latest 2>/dev/null" 2>/dev/null
+}
+
+# Latest COMPLETED savepoint path for a job, read from the SHARED CMF catalog
+# (Postgres). This is the load-bearing role of the shared metadata DB at failover:
+# the secondary reads each job's recovery point from the SAME catalog the (now-dead)
+# primary wrote to -- no cross-cluster copy, because they share one database.
+latest_savepoint_path() {
+  local resource="$1"
+  docker exec postgres psql -U "$CMF_DB_USER" -d "$CMF_DB_NAME" -tAc \
+    "select path from savepoint where resource_name='$resource' and state='COMPLETED' \
+       and path is not null and path <> '' order by creation_time desc limit 1;" 2>/dev/null \
+    | tr -d '[:space:]'
 }
 
 # Consume Avro records from a topic using a DEDICATED throwaway pod.
@@ -156,52 +209,43 @@ topic_end_offsets() {
 # the pod down. A separate pod has its own memory; LOG_DIR=/tmp avoids the
 # read-only-logdir noise.
 avro_consume() {
-  local ctx="$1" topic="$2" n="${3:-6}"
-  kc "$ctx" -n "$CONFLUENT_NS" run "avro-viewer-$$-$RANDOM" --rm -i --restart=Never \
+  local ctx="$1"
+  local topic="$2"
+  local n="${3:-6}"
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" run "avro-viewer-$$-$RANDOM" --rm -i --restart=Never \
     --image="confluentinc/cp-schema-registry:${CP_IMAGE_TAG}" \
     --env LOG_DIR=/tmp --env KAFKA_HEAP_OPTS=-Xmx256m --command -- \
     kafka-avro-console-consumer \
       --bootstrap-server kafka.confluent.svc.cluster.local:9071 \
-      --property schema.registry.url=http://schemaregistry.confluent.svc.cluster.local:8081 \
+      --formatter-property schema.registry.url=http://schemaregistry.confluent.svc.cluster.local:8081 \
       --topic "$topic" --from-beginning --max-messages "$n" --timeout-ms 40000 2>/dev/null
 }
 
-# Latest schema version JSON for a subject (id + version + schema).
-schema_latest() {
-  local ctx="$1" subject="$2"
-  kc "$ctx" -n "$CONFLUENT_NS" exec schemaregistry-0 -- bash -lc \
-    "curl -s localhost:8081/subjects/'$subject'/versions/latest 2>/dev/null" 2>/dev/null
-}
-
-# Newest retained checkpoint path in MinIO (s3a://…/chk-N), or empty.
-# `mc ls -r local/flink/` yields paths relative to the BUCKET root (they include
-# the "checkpoints/" prefix); sort by timestamp so the newest wins across job ids.
-latest_checkpoint_s3a() {
-  local cp; cp=$(MC ls -r local/flink/ 2>/dev/null | grep 'checkpoints/.*/_metadata' \
-      | sort -k1,2 | tail -1 | awk '{print $NF}')
-  [[ -n "$cp" ]] && echo "s3a://flink/$(dirname "$cp")"
-}
-
-# Deploy Control Center (+ Prometheus + Alertmanager) on a context. Run AFTER the
-# Flink stack so C3 detects CMF/Flink at startup (R3).
-c3_up() {
-  local ctx="$1" dir="$2"
-  log "[$ctx] Deploying Control Center next-gen (plaintext)"
-  kc "$ctx" apply -f "${REPO_DIR}/${dir}/cp/control-center.yaml"
-  wait_all_ready "$ctx" "$CONFLUENT_NS" 900s
-}
-
-# Install cert-manager + Flink operator + CMF (plaintext) on a context.
-install_flink_stack() {
+# One "userid=<id> field=<value> ..." line PER USER (deduped, latest value wins)
+# from a compacted, per-user upsert topic (event-aggregates) -- used by the
+# failover drill to compare the job's output before and after the outage.
+# Reuses avro_consume and reshapes its Avro-as-JSON output with jq.
+#
+# Two console-consumer quirks handled here:
+#  - a nullable Avro field prints as a union object {"long": N} instead of a bare
+#    N; unwrap it to its single value.
+#  - drop any line that is not a JSON object before it reaches jq (a stray CLI
+#    banner on stdout would otherwise abort the whole jq parse).
+# We sample 50 messages (not a handful) because the demo's userid keyspace is only
+# 10 values (user-0..user-9); deduping to the LATEST row per user and sorting by
+# userid is what makes the before/after comparison stable and complete.
+sample_upsert_rows() {
   local ctx="$1"
-  log "[$ctx] Installing cert-manager ${CERT_MANAGER_VERSION}"
-  kc "$ctx" apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
-  wait_endpoints "$ctx" cert-manager cert-manager-webhook 240
-  log "[$ctx] Installing Flink Kubernetes Operator ${FLINK_OPERATOR_VERSION}"
-  helmc "$ctx" upgrade --install cp-flink-kubernetes-operator confluentinc/flink-kubernetes-operator \
-    --version "$FLINK_OPERATOR_VERSION" --namespace "$CONFLUENT_NS" --set watchNamespaces="{${CONFLUENT_NS}}" >/dev/null
-  log "[$ctx] Installing Confluent Manager for Apache Flink ${CMF_VERSION} (plaintext, sql.production=false)"
-  helmc "$ctx" upgrade --install cmf confluentinc/confluent-manager-for-apache-flink \
-    --version "$CMF_VERSION" --namespace "$CONFLUENT_NS" --set cmf.sql.production=false >/dev/null
-  wait_all_ready "$ctx" "$CONFLUENT_NS" 600s
+  local topic="$2"
+  shift 2
+  local filter='"userid=" + .userid'
+  local f
+  for f in "$@"; do
+    filter="${filter} + \" ${f}=\" + ((.${f} | if type == \"object\" then (to_entries[0].value) else . end) | tostring)"
+  done
+  avro_consume "$ctx" "$topic" 50 \
+    | grep -E '^\{.*\}$' \
+    | jq -r "$filter" 2>/dev/null \
+    | awk '{ uid=$1; sub(/^userid=/,"",uid); latest[uid]=$0 } END { for (u in latest) print latest[u] }' \
+    | sort
 }

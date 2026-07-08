@@ -1,10 +1,10 @@
 # 🛟 CP Flink Disaster Recovery — Hands-On Test Environment
 
-> The objective of the demo is to test a **real Confluent Platform for Apache Flink failover** on your laptop: build the
-> environment one pillar at a time, watch the primary process data, kill it, and restore the
-> Flink job on the secondary from shared object storage so a stateful streaming aggregation
-> resumes **exactly where it left off** — with the Kafka data and Avro schemas already waiting
-> on the other side.
+> The objective of the demo is to test a **real Confluent Platform for Apache Flink Disaster Recovery scenario** on
+> your laptop: build the environment, watch the primary cluster process data with
+> **a Flink job**, kill it, and have the secondary cluster **resume it exactly where it left
+> off**, using a **shared object store** for job state and a **shared CMF metadata database** for
+> the control-plane catalog.
 
 <p>
 <img alt="Confluent Platform 8.2" src="https://img.shields.io/badge/Confluent%20Platform-8.2-blue">
@@ -14,305 +14,254 @@
 </p>
 
 > ⚠️ **Not for production.** Deliberately plaintext (no mTLS/RBAC/MDS) and minimal, so the focus
-> stays on *Disaster Recovery* rather than configuring clusters high availability or security plumbing.
+> stays on *Disaster Recovery* rather than configuring cluster high availability or security plumbing.
 
 ## Contents
 - [🛟 CP Flink Disaster Recovery — Hands-On Test Environment](#-cp-flink-disaster-recovery--hands-on-test-environment)
   - [Contents](#contents)
-  - [The three pillars](#the-three-pillars)
+  - [The pillars](#the-pillars)
+  - [The Processing](#the-processing)
   - [How CP Flink DR works](#how-cp-flink-dr-works)
+  - [Why only a FlinkApplication (and not SQL Statements)](#why-only-a-flinkapplication-and-not-sql-statements)
   - [Prerequisites](#prerequisites)
-  - [Stage 1 · Deploy the three pillars](#stage-1--deploy-the-three-pillars)
-    - [1a · Object storage (the shared state carrier)](#1a--object-storage-the-shared-state-carrier)
+  - [Stage 1 · Deploy the pillars](#stage-1--deploy-the-pillars)
+    - [1a · Shared services (state + metadata backbone)](#1a--shared-services-state--metadata-backbone)
     - [1b · Primary cluster (the production site)](#1b--primary-cluster-the-production-site)
-    - [1c · Secondary cluster (the armed standby)](#1c--secondary-cluster-the-armed-standby)
+    - [1c · Secondary cluster (the dormant standby)](#1c--secondary-cluster-the-dormant-standby)
   - [Stage 2 · Steady state](#stage-2--steady-state)
-    - [Everything that is now running](#everything-that-is-now-running)
   - [Stage 3 · Outage \& failover](#stage-3--outage--failover)
   - [Stage 4 · Stabilized on the secondary](#stage-4--stabilized-on-the-secondary)
-  - [Stage 5 · Failback to the primary (advanced)](#stage-5--failback-to-the-primary-advanced)
-  - [Stage 6 · Cleanup](#stage-6--cleanup)
+  - [Stage 5 · Cleanup](#stage-5--cleanup)
   - [Reference](#reference)
     - [How the two clusters talk](#how-the-two-clusters-talk)
 
 ---
 
-## The three pillars
+## The pillars
 
-The demo spins up two independent Kubernetes clusters, called `primary`and `secondary`, using Kind to simulate a real production environment and an associated disaster recovery environment.
+The demo spins up two independent Kubernetes clusters, `primary` and `secondary`, using kind to
+simulate a production site and its disaster-recovery site. Alongside them, a set of **shared
+services** (reachable from both clusters) provides the two things a Flink workload needs to
+survive losing a whole cluster:
 
-Apart from the Kubernetes clusters, an independent, external, object storage accesible from both sites is deployed using Min.io as a docker container.
+- **MinIO** — object storage for Flink **checkpoints + savepoints** (the job *state*).
+- **Postgres** — the **CMF metadata database**, pointed at by *both* clusters' CMF. It holds the
+  control-plane *catalog*: environments, applications, and their savepoint references. Because
+  both CMFs share this one database, the secondary already knows everything the primary
+  authored — **no metadata replication needed**.
 
-```mermaid
-flowchart LR
-    subgraph P["🟢 PRIMARY  (kind: primary)"]
-        direction TB
-        PD["Datagen Connector<br/>(Avro events)"] --> PK["Kafka + KRaft"]
-        PSR["Schema Registry"]
-        PF["CP Flink: Operator + CMF<br/>FlinkApplication ▶ RUNNING"]
-        PC3["Control Center"]
-        PK --> PF
-    end
-    subgraph S["🟡 SECONDARY  (kind: secondary)"]
-        direction TB
-        SK["Kafka + KRaft<br/>(events = read-only mirror)"]
-        SSR["Schema Registry"]
-        SF["CP Flink: Operator + CMF<br/>FlinkApplication ⏸ on failover"]
-        SC3["Control Center"]
-    end
-    PK -- "Cluster Link<br/>(offset-preserving)" --> SK
-    PSR -- "Schema Link" --> SSR
-    PF -- "checkpoints / savepoints (s3a)" --> M[("📦 MinIO<br/>bucket: flink")]
-    M -. "restore on failover (s3a)" .-> SF
-```
+![alt text](images/image1.png)
 
-| Pillar | Directory | Runs |
-| --- | --- | --- |
-| 🟢 **Primary** | [primary/](primary/) | KRaft Controller + Kafka + Schema Registry · Kafka Connect + Datagen (Avro format) · Flink Operator + CMF · the **running** FlinkApplication · Control Center |
-| 🟡 **Secondary** | [secondary/](secondary/) | Same CP + CP-Flink stack, **idle** · destination of the Cluster Link + Schema Link · Control Center · FlinkApplication only after a failover |
-| 📦 **Object storage** | [minio/](minio/) | MinIO — the Flink checkpoints & savepoints shared by both clusters |
+## The Processing
 
-**Flink job:** The job ([dr-job.sql](flink-sql/flink-sql-runner-example/sql-scripts/dr-job.sql)) is a single
-stateful aggregation: read Avro `events`, keep a running per-user `count` + `sum`, write Avro
-`event-aggregates`. Those running totals are the **state** that must survive the failover.
+On top of the pillars, the primary runs a small, deliberately **stateful** Flink workload — an
+**aggregator** ([dr-job.sql](flink-sql/flink-sql-runner-example/sql-scripts/dr-job.sql)): a
+`FlinkApplication` reading Avro `events`, keeping a per-user running `count` + `sum`, writing Avro
+`event-aggregates`. Those totals are the **state** that must survive:
+
+![alt text](images/image2.png)
+
+The job performs a stateful operation that relies on recovering its state to be able to continue
+processing in the secondary environment.
 
 ## How CP Flink DR works
 
-Three independent layers carry the workload across the failover boundary — miss any one and the
-restored job is wrong:
+Apart from relying on Cluster Linking for mirroring topic data and Schema Linking for mirroring Schemas,
+CP Flink adds two more repositories that we need to care about:
 
-1. **Flink job State** → savepoints / externalized checkpoints in MinIO; restore with the FlinkApplication
-   `job.initialSavepointPath` (a raw `s3a://…` path — **not** a CMF savepoint UID, which is
-   per-CMF and unknown to the secondary).
-2. **Topic Data** → **Cluster Linking**, which is *offset-preserving*. Flink stores its source offsets
-   inside the checkpoint, so the mirror must keep the same offsets for the restore to resume
-   correctly.
-3. **Schemas** → **Schema Linking** replicates `events-value` to the secondary Schema Registry
-   preserving the schema **ID**, so the restored job can decode the mirrored Avro.
+1. **CMF metadata database (Postgres)**. The Confluent Manager for Apache Flink (AKA CMF) stores the
+   control-plane catalog in this database: environments, applications, and their savepoint
+   references. A shared database is used here for the sake of simplicity, a replicated
+   DB would be probably more realistic for a production environment.
 
-Keep these three layers in mind — the rest of the demo simply builds them (Stage 1), watches them
-in balance (Stage 2), and then proves they all cross the boundary together (Stages 3–4).
+2. **Job state** → checkpoints / savepoints in **MinIO** (shared). The FlinkApplication can resume
+   from a retained checkpoint or a raw `s3a://…` path.
+
+> 🔑 **Active/passive.** Two live CMF instances against one shared database could have unexpected consequences, since both would reconcile and run the jobs (split-brain). The demo keeps **exactly
+> one CMF live at a time: the secondary CMF is scaled to 0 replicas until failover.
+
+## Why only a FlinkApplication (and not SQL Statements)
+
+CP Flink can run a workload two ways: as a **`FlinkApplication`** (a packaged job whose state lives
+in checkpoints/savepoints, as used here) or as SQL **`FlinkStatement`s** that CMF compiles and runs on a **`FlinkComputePool`**. This demo deliberately uses **only the FlinkApplication**, because a
+Statement's *state* cannot yet survive a cross-CMF failover:
+
+- The **compute pool** is just metadata in the shared catalog, so recreating it on the secondary is
+  trivial — that part fails over fine.
+- The **problem is the state.** A Statement's savepoint is bound to the **compiled query plan** CMF
+  generated for that SQL. When a *different* CMF instance recompiles the same SQL on the secondary, it can produce a **different compiled plan** (it depends on parameters beyond the SQL text itself), and a savepoint taken against the old plan is **not compatible** with the new one — so the restored Statement cannot resume from its state.
+- Confluent is addressing this with a **carry-over offsets** capability that is **not yet available**.
+
+Until that ships, a Statement failed over to another CMF would have to **start from scratch** rather
+than continue, which would break the "resume exactly where it left off" guarantee this demo exists to prove. So the demo stays on the FlinkApplication path, which works end-to-end today; the Statement scenario can be added once carry-over offsets lands.
 
 ## Prerequisites
 
 `kind` (≥ v0.32.0), `kubectl`, `helm`, `docker`, `mvn`, `jq`, `yq`.
 
-Due to the different environments being deployed, your docker will need to have at least 20GB RAM available.
-
-Versions are pinned in [versions.env](versions.env).
+Two full CP + CP-Flink stacks, a Flink job, Control Center on both, an idle Connect on each side,
+plus MinIO + Postgres — give Docker at least **~24 GB RAM**. Versions are pinned in
+[versions.env](versions.env).
 
 ---
 
-## Stage 1 · Deploy the three pillars
+## Stage 1 · Deploy the pillars
 
-Deploy the pillars **in this order** — each depends on the previous one, and each script ends with
-a summary of *what it deployed* and *the configuration that matters for DR*.
+Deploy in this order. Each step depends on the previous one, and each script ends with a summary of
+*what it deployed* and *the configuration that matters for DR*.
 
-### 1a · Object storage (the shared state carrier)
+### 1a · Shared services (state + metadata backbone)
+
+First of all, deploy the shared services: the PostgreSQL database (db `cmf`) and the Min.io object storage
+(bucket `flink`). These are deployed as docker containers outside the kind kubernetes clusters.
 
 ```bash
-scripts/deploy-object-storage.sh
+./scripts/deploy-general-services.sh
 ```
 
-Starts MinIO (an S3-compatible object store) as a plain docker container and creates the `flink`
-bucket. **This is deployed first on purpose:** it is the only resource *both* clusters touch, and
-it is what carries the Flink **state** across the failover boundary.
-
-| DR-relevant | Why it matters |
-| --- | --- |
-| Both clusters use the **same `s3.endpoint` + bucket** (`http://host.docker.internal:9000`, `flink/`) | A snapshot the primary writes is byte-for-byte readable by the secondary. |
-| The store lives **outside** both kind clusters | If a whole cluster is lost, the state it checkpointed still exists here and can be restored elsewhere. |
-
-You can access min.io console at http://localhost:9001 (`minioadmin` / `minioadmin`).
+Once up and running, you can access the Min.io console at http://localhost:9001 (`minioadmin` / `minioadmin`).
 
 ### 1b · Primary cluster (the production site)
 
-```bash
-scripts/deploy-primary.sh
-```
-
-Creates the shared docker network and the `primary` kind cluster, then deploys a complete CP +
-CP-Flink stack and **starts the stateful job**.
-
-The Datagen connector produces `avro` events continuously to the `events` topic and the flink job generates an aggregate and sum and publishes it to the `events_aggregated` topic and continuously checkpoints its state to MinIO.
-
-This is the site that does the real work — and everything that makes that work *recoverable* is configured here:
-
-| DR-relevant configuration | File | Why it matters |
-| --- | --- | --- |
-| `state.checkpoints.dir = s3a://flink/checkpoints` (+ savepoints) | [flink-application.yaml](primary/flink/flink-application.yaml) | The only copy of Flink state that outlives this cluster lives off-cluster, in MinIO. |
-| `externalized-checkpoint-retention = RETAIN_ON_CANCELLATION`, `interval = 10s` | [flink-application.yaml](primary/flink/flink-application.yaml) | In a disaster you can't take a fresh savepoint; the last *retained* checkpoint (≤10 s old) is the recovery point → **RPO ≈ the checkpoint interval**. |
-| Kafka external listener advertised as **`primary-control-plane:30092`** | [cp/kafka.yaml](primary/cp/kafka.yaml) | The secondary's Cluster Link reaches this broker by a name it can resolve over the shared network; `localhost` would be unreachable cross-cluster. |
-| `confluent.cluster.link.enable=true` + fixed KRaft `clusterID` | [cp/kafka.yaml](primary/cp/kafka.yaml) | This broker is the Cluster Link **source**; the fixed id lets the link name it. |
-| Schema Registry `enableSchemaExporter=true` | [cp/kafka.yaml](primary/cp/kafka.yaml) | Source side of Schema Linking — it pushes `events-value` to the secondary SR. |
-
-When it finishes, checkpoints are already accumulating under `s3a://flink/checkpoints` in MinIO.
-
-### 1c · Secondary cluster (the armed standby)
+Start the primary environment by running the following script. It will spin up a KRaft Controller, a Kafka
+Broker, a Schema Registry, a Connect node with a Datagen connector, a Control Center, the CMF, and the
+FlinkApplication, so expect it to take several minutes to complete:
 
 ```bash
-scripts/deploy-secondary.sh
+./scripts/deploy-primary.sh
 ```
 
-Creates the `secondary` kind cluster, joins it to the shared network, teaches both clusters to
-resolve each other (CoreDNS), then deploys the *same* CP + CP-Flink stack — but with **no Flink
-job running**. Instead it stands up the replication that keeps the standby continuously ready:
+The script will notify each step it takes and will present a final summary of the primary environment.
 
-| DR-relevant configuration | File | Why it matters |
-| --- | --- | --- |
-| **Offset-preserving** Cluster Link, destination-initiated | [cluster-link.yaml](secondary/replication/cluster-link.yaml) | Flink stores source offsets *inside* the checkpoint; the mirror must keep the **same offsets** or the restored job resumes at the wrong place. |
-| `consumer.offset.sync.enable=false` | [cluster-link.yaml](secondary/replication/cluster-link.yaml) | Flink tracks offsets in its checkpoint, not in consumer groups — nothing to sync; the offset-for-offset mirror is the part DR relies on. |
-| Schema Exporter replicating `events-value` (applied on the **primary**) | [schema-exporter.yaml](secondary/replication/schema-exporter.yaml) | The mirrored `events` are Avro; the restored job can only deserialize them if the secondary SR has that subject at the **same id**. |
-| Only the **input** topic is mirrored; `event-aggregates` stays **writable** here | [topics.yaml](secondary/data/topics.yaml) | A Cluster-Linked topic is read-only, but the restored job needs somewhere to write output. |
-| **No FlinkApplication at rest** — CMF idle | [flink/](secondary/flink/) | Keeps the standby cheap and makes "failover" a real, observable action. |
+Notice that [flink-application.yaml](primary/flink/flink-application.yaml) defines `execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION`, which is the Flink config key that controls what happens to externalized checkpoints when a job terminates. With the value `RETAIN_ON_CANCELLATION` it keeps the checkpoint in the storage on cancellation and failure, which is essential for our Disaster Recovery Scenario.
 
-<details><summary>What each script does under the hood (helpers in scripts/lib.sh)</summary>
+### 1c · Secondary cluster (the dormant standby)
 
-- **Shared network + CoreDNS** — both kind control-planes join the `kind-shared` docker network;
-  each cluster's CoreDNS is patched with a hosts entry for the peer (see
-  [How the two clusters talk](#how-the-two-clusters-talk)).
-- **CP stack** — CFK operator via Helm, then KRaft + Kafka + Schema Registry from `cp/kafka.yaml`.
-- **CP-Flink** — cert-manager + Flink Kubernetes Operator + CMF (plaintext, `sql.production=false`).
-- **Image** — the shared `flink-sql-runner-example` image is built once and side-loaded into each
-  kind cluster (`imagePullPolicy: Never`).
-- **Control Center** — deployed *after* CMF on each cluster so it detects Flink.
+Run the following script to spin up the secondary environment. As previously, the script will notify each step it takes and will present a final summary of the primary environment. This script will also take several minutes to complete.
 
-</details>
+```bash
+./scripts/deploy-secondary.sh
+```
+
+The secondary environment has no Datagen connector deployed (but Connect is deployed and the Datagen connector image is built) and the CMF is configured to point at the same PostgeSQL metadata database and Min.io object storage bucket as the CMF in the Primary cluster, but scaled to 0.
 
 ---
 
 ## Stage 2 · Steady state
 
-At this point, the primary, production cluster is alive and kicking, receiving data and processing it with a Flink job. The Flink job is using an external, durable, storage to store periodic checkpoints, which are accesible from the secondary cluster. And at the same time, Cluster Linking and Schema Linking are syncing the data and schema information to the secondary cluster, making it ready for a Disaster Recovery.
+The primary is alive and kicking: the Flink job running, checkpointing to MinIO and recording
+its catalog + periodic savepoints in the shared Postgres. Cluster Linking and Schema Linking keep
+the secondary's data and schemas current, and the secondary CMF sits **dormant**, armed but doing
+no compute and Connect is deployed, but the Datagen connector is not.
 
-Run these commands to make the different management ports accesible:
+Port-forward the UIs to access the different management consoles:
 
 ```bash
-kubectl --context kind-primary -n confluent port-forward svc/controlcenter-ng 9021:9021 > /dev/null 2>&1 &
+kubectl --context kind-primary   -n confluent port-forward svc/controlcenter-ng 9021:9021 > /dev/null 2>&1 &
 kubectl --context kind-secondary -n confluent port-forward svc/controlcenter-ng 9022:9021 > /dev/null 2>&1 &
-kubectl --context kind-primary -n confluent port-forward svc/flink-app-rest 8081:8081 > /dev/null 2>&1 &
+kubectl --context kind-primary   -n confluent port-forward svc/flink-app-rest 8081:8081 > /dev/null 2>&1 &
 ```
-
-And now you can access:
 
 - Primary Control Center: http://localhost:9021
-- Primary Flink Dashboard: http://localhost:8081
+- Primary Flink dashboard: http://localhost:8081
 - Secondary Control Center: http://localhost:9022
-- Min.io console: http://localhost:9001 (minioadmin / minioadmin).
+- MinIO console: http://localhost:9001
 
-Additionally, you can check the health of all the components in the demo by running:
+Then snapshot the whole environment:
 
 ```bash
-scripts/status.sh
+./scripts/status.sh
 ```
 
-The script verifies also the  **latest recovery point in MinIO and its age** — that age *is* your current RPO.
-
-### Everything that is now running
-
-| Component | Pillar | Role |
-| --- | --- | --- |
-| `kraftcontroller-0` | primary & secondary | KRaft metadata quorum (replaces ZooKeeper) |
-| `kafka-0` | primary & secondary | the broker; primary is the link **source**, secondary the **destination** |
-| `schemaregistry-0` | primary & secondary | Avro schemas; Schema Linking source (primary) / destination (secondary) |
-| `connect-0` + `datagen-events` | primary | Kafka Connect running the Datagen source → Avro `events` |
-| `flink-kubernetes-operator-*` | primary & secondary | reconciles FlinkApplications |
-| `confluent-manager-for-apache-flink-*` (CMF) | primary & secondary | control plane for CP Flink |
-| `flink-app-*` (JobManager) + `flink-app-taskmanager-*` | primary (secondary on failover) | the running job |
-| `controlcenter-ng-0` (+ `prometheus`/`alertmanager`) | primary & secondary | the web UI + its metrics store |
-| `confluent-operator-*` | primary & secondary | Confluent for Kubernetes (CFK) operator |
-| MinIO (`docker`) | — | shared S3 object store for checkpoints/savepoints |
+`status.sh` shows the job, the **shared MinIO** contents (+ latest recovery point / RPO), the
+**shared Postgres** catalog, the **active/passive CMF** (primary ready=1, secondary ready=0), and
+the two data invariants, `events` offsets match, and `events-value` schema id matches.
 
 ---
 
 ## Stage 3 · Outage & failover
 
-Suddenly, the primary cluster is completely gone. Nothing we expected or planned, so we have to bring the workload up on the secondary by restoring the job from the last snapshot in MinIO. The secondary can take over because **everything except the live
-state was already in place** (offset-preserving mirror, linked schema, idle CMF, writable output) the failover is the single act of restoring the state.
+Before simulating the outage, let the primary run for some minutes, so that it generates enough information in the topic fed by the Flink job. When you are ready to simulate the outage, check that the steady situation in the primary cluster is generating all the recovery data that will be needed in the failover process:
 
-Drive it with the narrated script — it prints *what* and *why* at every step:
+```bash
+./scripts/primary-status-checkpoint.sh
+```
 
-Stop the primary cluster:
+The script will check:
+
+- if the schemas are present in the secondary Schema Registry,
+- the savepoint for the Flink job is being generated in the shared object storage and
+- will take some samples of the latest aggregated calculations of the job, so that we can later check if the job in the secondary cluster continued from the same state, or started from scratch.
+
+Suddenly the primary cluster is gone. Simulate it by running the following command:
 
 ```bash
 docker stop primary-control-plane
 ```
 
-And now execute the necessary steps to start the processing in the secondary cluster:
+And as soon as possible, so that your RPO keeps as low as possible, you want to run your failover procedures to shift the workloads to the secondary cluster. Run this script to perform it:
 
 ```bash
-scripts/failover.sh
-````
+./scripts/failover-takeover.sh
+```
 
-The script outputs all the details of the steps being done. These are:
+The script will:
 
-1. **Preflight** — asserts `events-value` is present on the secondary SR. If Schema Linking hadn't replicated it, the restored job couldn't decode the mirrored Avro — *that missing check is the most common way a Flink failover silently fails.*
-2. **Find the recovery point** — the latest retained checkpoint (unplanned) or a fresh savepoint (planned) in MinIO; its **age is reported as the RPO** (the data-loss window).
-3. **Restore** — applies the secondary FlinkApplication with `job.initialSavepointPath` set to the raw `s3a://…` path.
-4. **Watch it come up** — the JobManager log shows `Restoring … from Savepoint …`.
-5. **Prove continuity** — reads `event-aggregates` on the secondary and shows the per-user counts **continuing** rather than resetting to 1.
+- first, make sure that the primary CMF is unreachable, to avoid a split-brain scenario.
+- promote the 'events' topic in the secondary environment from mirror-topic to standard topic, so that it is writeable, and start the Datagen connector to start generating information,
+- activate the CMF in the secondary cluster, by scaling it to 1.
+- deploy the Flink entities
 
-A graceful failover can also be simulated by running:
+The secondary CMF is started with `metadataSync=false` so that it does not automatically start any process, since it would start it fresh. Instead, it keeps it to false to have full control of the failover process, and leverages `job.initialSavepointPath` and the shared access to the savepoint in the object store to resume the processing where it left off.
+
+Finally, **check the status of the processes accesing the Control Center** on the secondary environment at http://localhost:9022, or run the verify script:
 
 ```bash
-scripts/failover.sh --mode planned
-````
+./scripts/failover-verify.sh
+```
 
-This will trigger a savepoint before starting the failover process, achieving a RPO very close to zero.
+The verify script's **step 1** confirms `events` keeps **growing** (the promoted topic is now produced
+locally), and **step 2** prints *every* tracked user's restored counter next to its pre-outage value,
+e.g.:
+
+```text
+AFTER  (secondary) : userid=user-0 event_count=52 total_amount=2610
+BEFORE (primary)   : userid=user-0 event_count=50 total_amount=2500   ← same user, continuing ✅
+AFTER  (secondary) : userid=user-1 event_count=48 total_amount=2385
+BEFORE (primary)   : userid=user-1 event_count=46 total_amount=2290   ← same user, continuing ✅
+AFTER  (secondary) : userid=user-2 event_count=51 total_amount=2540
+BEFORE (primary)   : userid=user-2 event_count=49 total_amount=2455   ← same user, continuing ✅
+```
+
+Each user's count picks up from its pre-outage total instead of resetting to 1 — the demo's proof that
+the job **resumed exactly where it left off**, shown per user rather than merely asserted.
 
 ---
 
 ## Stage 4 · Stabilized on the secondary
 
-Once the restored job is up, the situation has stabilized: **state (Flink) + data (Kafka) + schemas
-(SR)** all crossed the boundary, so the aggregation continues on the secondary as if nothing
-happened, and `event-aggregates` keeps advancing there.
-
-Run again:
+Once the restored FlinkApplication is up, the situation has stabilized: **state (Flink) + data (Kafka) +
+schemas (SR) + control-plane catalog (Postgres)** all crossed the boundary, and `events` is now
+**produced locally** on the secondary (promoted mirror + datagen), so the job continues as if nothing
+happened.
 
 ```bash
-scripts/status.sh
+./scripts/status.sh
 ```
 
-to see that the Flink job now shows under SECONDARY and the results keep flowing.
-
-Confirm the counts keep climbing (they don't reset to 1) — that is the running state having
-survived.
-
----
-
-## Stage 5 · Failback to the primary (advanced)
-
-Failback — moving the workload *back* to the primary once it recovers — is a genuinely more
-involved operation than failover, so this demo **describes** it rather than scripting it. The shape
-of it, reusing the exact same three DR layers in reverse:
-
-1. **Let the primary catch up as a follower.** Reverse the replication direction: create a Cluster
-   Link **on the primary** with the secondary as source (and a Schema Exporter secondary → primary),
-   so the primary re-mirrors the data the secondary produced while it was in charge.
-2. **Quiesce the secondary.** Stop the secondary job with a **savepoint** (`upgradeMode: savepoint`)
-   so a clean recovery point lands in the shared MinIO bucket, and stop producing.
-3. **Restore on the primary.** Apply the primary FlinkApplication with `initialSavepointPath` set to
-   that secondary savepoint — the same raw-`s3a`-path restore used for failover, just pointing the
-   other way.
-4. **Promote & resume.** Make the primary's input topic writable again (mirror-topic promotion),
-   start the job, and remove the reverse link once the primary is the source of truth again.
-
-Why it's harder than failover — the caveats to plan for:
-
-- **Both directions of every link.** Failover uses primary → secondary links; failback needs
-  secondary → primary links stood up and later torn down, without leaving a replication loop.
-- **Mirror-topic promotion.** A Cluster-Linked topic is read-only until promoted; failback requires
-  promoting on the side you're handing control to, in the right order.
-- **A clean cutover point.** You need a moment where writes have stopped on the secondary and the
-  primary has caught up, or you risk gaps/duplicates.
+The FlinkApplication now shows under **SECONDARY**, the active CMF is the secondary (ready=1, primary=0),
+and `event-aggregates` keeps advancing with the **restored** per-user counts (they don't reset to 1) —
+the running state survived the loss of the primary.
 
 ---
 
-## Stage 6 · Cleanup
+## Stage 5 · Cleanup
+
+Delete both kind clusters, the shared network, and the shared services (MinIO **and** Postgres, with
+their volumes):
 
 ```bash
-cleanup.sh                 # deletes both kind clusters, the shared network, and MinIO (+ volume)
+./cleanup.sh
 ```
 
 It also prints how to remove the `/etc/hosts` entries added during Stage 1 if you want them gone.
@@ -325,8 +274,8 @@ It also prints how to remove the `/etc/hosts` entries added during Stage 1 if yo
 
 Two independent kind clusters can't resolve each other's container names from inside pods by
 default. The fix (applied automatically in Stage 1c) is a small **CoreDNS hosts entry** in each
-cluster pointing the peer's container name at its IP on the shared docker network:
+cluster pointing the peer's container name at its IP on the shared docker network `kind-shared`.
 
-MinIO is reached separately, by both clusters, at `http://host.docker.internal:9000` (no shared
-network needed for object storage). Full rationale + the weaknesses this addresses: see
-[demo_adaptation.md](demo_adaptation.md) (W1, W6).
+The **shared services** are reached separately, by both clusters, over the host:
+`http://host.docker.internal:9000` (MinIO) and `host.docker.internal:5432` (Postgres) — no shared
+network needed for them.

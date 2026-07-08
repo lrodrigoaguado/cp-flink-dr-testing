@@ -1,0 +1,77 @@
+# ── SHARED SERVICES: object storage (MinIO) + metadata database (Postgres) ──
+# These two services live OUTSIDE both kind clusters and are reachable from both
+# at host.docker.internal (works on Docker Desktop / OrbStack on macOS). Together
+# they are the DR backbone:
+#
+#   • MinIO    → shared object store for Flink checkpoints + savepoints (the STATE).
+#   • Postgres → the CMF metadata database, SHARED by both clusters' CMF instances
+#                (the CONTROL-PLANE catalog: environments, applications, compute
+#                pools, statements and their savepoint references). Because both
+#                CMFs point at THIS one database, no replication is needed — they
+#                literally see the same catalog. (Only ONE CMF is active at a time;
+#                see the active/passive design in complete_dr.md, weakness X1.)
+#
+# The bucket/endpoint and the db/endpoint are identical from both clusters, so the
+# secondary can read a savepoint the primary wrote AND resume the jobs the primary
+# authored in the shared catalog.
+services:
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"     # S3 API   (pods: http://host.docker.internal:9000)
+      - "9001:9001"     # console  (host: http://localhost:9001)
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  # One-shot: wait for MinIO, then create the "flink" bucket (checkpoints/, savepoints/).
+  createbuckets:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 minioadmin minioadmin; do
+        echo 'Waiting for MinIO...'; sleep 1;
+      done;
+      mc mb --ignore-existing local/flink;
+      echo 'Bucket flink ready';
+      "
+
+  # Shared CMF metadata database. POSTGRES_DB pre-creates the 'cmf' database that
+  # CMF expects (cmf.database.jdbc.database=cmf). Pods reach it at
+  # host.docker.internal:5432. Both clusters' CMF use the SAME db/user/password.
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    environment:
+      POSTGRES_USER: cmf
+      POSTGRES_PASSWORD: cmf
+      POSTGRES_DB: cmf
+    ports:
+      - "5432:5432"     # JDBC (pods: host.docker.internal:5432)
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cmf -d cmf"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  minio-data:
+  pg-data:
+
+# Own bridge network shared by MinIO + Postgres. Cross-cluster access does NOT
+# depend on this — pods use host.docker.internal. (On Linux, where that is not
+# automatic, connect these containers to the kind-shared network and reference
+# them by name instead — see demo_adaptation.md, weakness W1 / complete_dr.md X10.)
+networks:
+  default:
+    name: cp-flink-services-net

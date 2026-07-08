@@ -1,6 +1,6 @@
 # Plaintext CMFRestClass on the SECONDARY (its own idle CMF). Identical to the
 # primary's — each cluster has its own CMF; savepoint UIDs are NOT shared across
-# them, which is why failover restores from a raw s3a path (design weakness W4).
+# them, which is why failover restores from a raw s3a path.
 apiVersion: platform.confluent.io/v1beta1
 kind: CMFRestClass
 metadata:

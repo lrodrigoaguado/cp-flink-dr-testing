@@ -3,35 +3,63 @@ set -uo pipefail
 
 # A single annotated snapshot of the whole CP Flink DR environment across BOTH
 # clusters + the shared object store. Answers "what is running and is DR healthy?"
-# Each section is independent and never aborts the script.
+# Each section is independent and never aborts the script (no 'set -e' on purpose).
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${REPO_DIR}/versions.env"
 source "${REPO_DIR}/scripts/lib.sh"
 
-hr() { printf '─%.0s' {1..74}; echo; }
-head2() { echo; hr; echo "  $*"; hr; }
+echo ""
+echo "=================================================================="
+echo "  CLUSTERS — pods (role in parentheses)"
+echo "=================================================================="
+echo ">>> PRIMARY (kind-primary)"
+kubectl --context "$PRIMARY_CTX" -n "$CONFLUENT_NS" get pods --no-headers 2>/dev/null | awk '{printf "   %-52s %-6s %s\n",$1,$2,$3}'
+echo ">>> SECONDARY (kind-secondary)"
+kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get pods --no-headers 2>/dev/null | awk '{printf "   %-52s %-6s %s\n",$1,$2,$3}'
 
-pods_for() {
-  local ctx="$1"
-  kc "$ctx" -n "$CONFLUENT_NS" get pods --no-headers 2>/dev/null | awk '{printf "   %-52s %-6s %s\n",$1,$2,$3}'
-}
-
-banner "CLUSTERS — pods (role in parentheses)"
-echo " ▸ PRIMARY (kind-primary)";   pods_for "$PRIMARY_CTX"
-echo " ▸ SECONDARY (kind-secondary)"; pods_for "$SECONDARY_CTX"
-
-banner "Object storage (MinIO bucket 'flink')"
+echo ""
+echo "=================================================================="
+echo "  SHARED SERVICES — object storage (MinIO) + metadata DB (Postgres)"
+echo "=================================================================="
+echo ">>> MinIO bucket 'flink' (Flink STATE — checkpoints + savepoints):"
 MC ls -r local/flink/ 2>/dev/null | awk '{print "   "$0}' | tail -12 || echo "   (MinIO unreachable)"
-cp="$(latest_checkpoint_s3a)"
+# Newest retained checkpoint path in MinIO (s3a://.../chk-N), or empty. Paths from
+# 'mc ls -r' are relative to the bucket root; sort by timestamp so the newest wins.
+chk_meta=$(MC ls -r local/flink/ 2>/dev/null | grep 'checkpoints/.*/_metadata' | sort -k1,2 | tail -1 | awk '{print $NF}')
+cp=""
+if [[ -n "$chk_meta" ]]; then
+  cp="s3a://flink/$(dirname "$chk_meta")"
+fi
 if [[ -n "$cp" ]]; then
   age=$(MC stat "local/flink/${cp#s3a://flink/}/_metadata" 2>/dev/null | awk -F': ' '/Date/{print $2}')
   echo "   Latest recovery point: $cp"
   echo "   Taken: ${age:-unknown}   (its age ≈ the failover RPO)"
 fi
+echo
+echo ">>> Postgres 'cmf' (CMF CONTROL-PLANE catalog — SHARED by both clusters):"
+docker exec postgres psql -U "${CMF_DB_USER}" -d "${CMF_DB_NAME}" -tAc \
+  "select 'tables='||count(*) from information_schema.tables where table_schema='public';" 2>/dev/null \
+  | sed 's/^/   /' || echo "   (Postgres unreachable)"
+echo "   Both clusters' CMF point here (host.docker.internal:${POSTGRES_PORT}/${CMF_DB_NAME}) — no replication."
+echo
+echo ">>> Active/passive CMF (exactly one live against the shared DB):"
+pr=$(kubectl --context "$PRIMARY_CTX"   -n "$CONFLUENT_NS" get deploy "$CMF_DEPLOYMENT" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+sr=$(kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get deploy "$CMF_DEPLOYMENT" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+echo "   primary CMF ready replicas=${pr:-0}   secondary CMF ready replicas=${sr:-0}"
+echo "   (steady state: primary=1 ACTIVE, secondary=0 DORMANT; after failover they swap)"
 
-banner "DATA REPLICATION — Cluster Link (offset-preserving) + Schema Link"
-kc "$SECONDARY_CTX" -n "$CONFLUENT_NS" get clusterlink 2>/dev/null | sed 's/^/   /' || echo "   (no cluster link yet)"
+echo ""
+echo "=================================================================="
+echo "  DATA REPLICATION — Cluster Link (offset-preserving) + Schema Link"
+echo "=================================================================="
+kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get clusterlink 2>/dev/null | sed 's/^/   /' || echo "   (no cluster link yet)"
+mstate=$(kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get clusterlink primary-link -o jsonpath='{.status.mirrorTopics.events.status}' 2>/dev/null)
+echo "   'events' mirror state on secondary: ${mstate:-<none>}  (ACTIVE = still a read-only mirror; promoted/failed-over = writable after failover)"
+# Which side is producing 'events'? (steady state: primary; after failover: secondary)
+pgen=$(kubectl --context "$PRIMARY_CTX"   -n "$CONFLUENT_NS" get connector datagen-events -o jsonpath='{.metadata.name}' 2>/dev/null)
+sgen=$(kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get connector datagen-events -o jsonpath='{.metadata.name}' 2>/dev/null)
+echo "   datagen producer present on:  primary=$([[ -n "$pgen" ]] && echo yes || echo no)   secondary=$([[ -n "$sgen" ]] && echo yes || echo 'no (created at failover)')"
 echo
 p_off=$(topic_end_offsets "$PRIMARY_CTX" events); s_off=$(topic_end_offsets "$SECONDARY_CTX" events)
 echo "   'events' end offsets  →  primary=${p_off:-?}   secondary(mirror)=${s_off:-?}"
@@ -50,8 +78,13 @@ echo "   'events-value' schema id  →  primary=${p_sid:-none}   secondary=${s_s
   && echo "   ✅ schema ids match → Schema Linking replicated the schema (failover can deserialize)" \
   || echo "   ⏳ schema not yet replicated to the secondary (failover would fail until it is)"
 
-banner "COMPUTE — Flink applications"
-echo " ▸ PRIMARY";   kc "$PRIMARY_CTX"   -n "$CONFLUENT_NS" get flinkapplication 2>/dev/null | sed 's/^/   /' || echo "   (none)"
-echo " ▸ SECONDARY"; kc "$SECONDARY_CTX" -n "$CONFLUENT_NS" get flinkapplication 2>/dev/null | sed 's/^/   /' || echo "   (none — standby until failover)"
+echo ""
+echo "=================================================================="
+echo "  COMPUTE — the FlinkApplication"
+echo "=================================================================="
+echo ">>> PRIMARY"
+kubectl --context "$PRIMARY_CTX"   -n "$CONFLUENT_NS" get flinkapplication 2>/dev/null | sed 's/^/   /' || echo "   (none)"
+echo ">>> SECONDARY"
+kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get flinkapplication 2>/dev/null | sed 's/^/   /' || echo "   (none — dormant standby until failover)"
 
 echo

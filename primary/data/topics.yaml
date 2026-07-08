@@ -1,7 +1,9 @@
 # Topics on the PRIMARY cluster.
-#   events           – input stream (JSON), produced by events-generator.
-#                      This topic is Cluster-Linked (offset-preserving) to the secondary.
-#   event-aggregates – output stream (JSON upsert) written by the Flink job.
+#   events                – input stream (Avro), produced by the Datagen connector.
+#                           Cluster-Linked (offset-preserving) to the secondary.
+#   event-aggregates      – the FlinkApplication's output (Avro upsert): per-user running
+#                           count + sum. NOT mirrored — the job is co-located, so each
+#                           cluster owns its own copy.
 ---
 apiVersion: platform.confluent.io/v1beta1
 kind: KafkaTopic
