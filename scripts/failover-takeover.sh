@@ -53,16 +53,21 @@ echo "=================================================================="
 # primary-status-checkpoint.sh reported).
 SP_APP="$(latest_savepoint_path flink-app || true)"
 
-# STEP 1 — fence the primary (single active CMF invariant).
+# STEP 1 — fence the primary at the shared-services layer (disaster-proof).
 echo ""
-echo "STEP 1: FENCE (if necessary) the primary CMF (guarantee a single active writer)"
+echo "STEP 1: FENCE the primary at the shared-services layer (single active writer — holds even if it returns)"
+# The fence disables the primary's MinIO user + Postgres role on the ALWAYS-UP
+# shared services, so it holds even though the primary is hard-down here — and keeps
+# holding if the primary comes back unannounced (its CMF/Flink cannot authenticate).
+fence_site primary
+# Belt-and-suspenders: if the primary API is still reachable (a planned failover),
+# also scale its CMF to 0. In a real outage this is skipped — the fence above suffices.
 if kubectl --context "$PRIMARY_CTX" get ns "$CONFLUENT_NS" >/dev/null 2>&1; then
   kubectl --context "$PRIMARY_CTX" -n "$CONFLUENT_NS" scale deployment "$CMF_DEPLOYMENT" --replicas=0 >/dev/null \
-    && echo "[$PRIMARY_CTX] CMF scaled to 0 replica(s)"
+    && echo "   primary CMF also scaled to 0 (it was still reachable)."
   kubectl --context "$PRIMARY_CTX" -n "$CONFLUENT_NS" rollout status "deployment/$CMF_DEPLOYMENT" --timeout=120s 2>/dev/null || true
-  echo "   ✅ primary CMF scaled to 0."
 else
-  echo "   ✅ primary is unreachable (already down) — nothing to fence."
+  echo "   primary unreachable (expected in a real outage) — credential fence already applied."
 fi
 
 # STEP 2 — data-plane takeover: make 'events' writable and restart the producer.
@@ -92,9 +97,10 @@ kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get connect connect >/dev/
 kubectl --context "$SECONDARY_CTX" apply -f "${REPO_DIR}/secondary/data/datagen-connector.yaml" >/dev/null
 echo "   ✅ secondary datagen connector created — 'events' is now being produced HERE."
 
-# STEP 3 — activate the secondary CMF.
+# STEP 3 — activate the secondary: enable its credentials, then scale the CMF up.
 echo ""
-echo "STEP 3: ACTIVATE the secondary CMF (it reads the shared catalog) scaling it to 1 replica"
+echo "STEP 3: ACTIVATE the secondary — enable its shared-service credentials, then scale CMF to 1 replica"
+unfence_site secondary        # the secondary's CMF (Postgres) + Flink (MinIO) need these
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" scale deployment "$CMF_DEPLOYMENT" --replicas=1 >/dev/null \
   && echo "[$SECONDARY_CTX] CMF scaled to 1 replica(s)"
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" rollout status "deployment/$CMF_DEPLOYMENT" --timeout=300s || true

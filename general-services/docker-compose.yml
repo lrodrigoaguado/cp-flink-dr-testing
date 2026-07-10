@@ -57,6 +57,9 @@ services:
       - "5432:5432"     # JDBC (pods: host.docker.internal:5432)
     volumes:
       - pg-data:/var/lib/postgresql/data
+      # Per-site login roles (the DR fence identities). Runs once on a fresh volume;
+      # deploy-general-services.sh re-asserts them idempotently from versions.env.
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U cmf -d cmf"]
       interval: 3s

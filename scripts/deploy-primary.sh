@@ -111,7 +111,7 @@ if ! kind_load_retry flink-sql-runner-example:latest "$PRIMARY_CLUSTER"; then
   echo "[ERROR] could not load the built job image into '$PRIMARY_CLUSTER'" >&2
   exit 1
 fi
-install_flink_stack "$PRIMARY_CTX"                       # CMF active on the shared DB (metadataSync=true)
+install_flink_stack "$PRIMARY_CTX" false                 # CMF active; metadataSync=false so it never AUTO-deploys the shared catalog's apps. The job is deployed explicitly below (kubectl apply), and this keeps failback fully controlled — a re-activated primary CMF will not auto-deploy a stale (secondary-authored) flink-app from the catalog.
 kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/cmf-rest-class.yaml"
 kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/flink-environment.yaml"
 kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/flink-application.yaml"

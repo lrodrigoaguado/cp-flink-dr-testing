@@ -115,6 +115,12 @@ fi
 install_flink_stack "$SECONDARY_CTX" false
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" scale deployment "$CMF_DEPLOYMENT" --replicas=0 >/dev/null
 echo "[$SECONDARY_CTX] CMF scaled to 0 replica(s)"
+# Fence the dormant standby on the shared services. The invariant is "enabled ==
+# active": the standby's MinIO user + Postgres role stay DISABLED until a failover
+# activates them (failover-takeover.sh STEP 3). install_flink_stack ran first, while
+# the secondary's role was still enabled, so its CMF verified the shared catalog OK.
+echo ">>> Fencing the dormant secondary (standby stays inert until failover)"
+fence_site secondary
 # CMFRestClass is inert CFK config (just an endpoint) — safe to apply now; the
 # FlinkApplication CRD is applied only at FAILOVER, once this CMF is activated, so
 # we never double-write the shared catalog from both clusters.

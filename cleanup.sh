@@ -19,8 +19,9 @@ docker network rm "$SHARED_NETWORK" || echo "[cleanup] could not remove the shar
 echo "[cleanup] Stopping shared services MinIO + Postgres (and removing their volumes)"
 docker compose -f "${REPO_DIR}/general-services/docker-compose.yml" down -v || echo "[cleanup] could not stop the shared services (ignoring)"
 
-echo "[cleanup] Removing the failover drill's pre-outage snapshot file"
-rm -f /tmp/cp-flink-dr-before-job1.txt || echo "[cleanup] could not remove the snapshot file (ignoring)"
+echo "[cleanup] Removing the failover/failback drill snapshot files"
+rm -f /tmp/cp-flink-dr-before-job1.txt /tmp/cp-flink-dr-before-failback.txt \
+  || echo "[cleanup] could not remove the snapshot files (ignoring)"
 
 # We added /etc/hosts entries during setup (they need sudo). We do not touch
 # /etc/hosts here without being asked -- just tell the user how to remove them.

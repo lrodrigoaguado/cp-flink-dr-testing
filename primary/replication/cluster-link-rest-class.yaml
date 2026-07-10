@@ -1,0 +1,16 @@
+# REVERSE-link REST class — the mirror image of secondary/replication/cluster-link-rest-class.yaml.
+# CFK uses it to create the reverse Cluster Link + mirror topic on the DESTINATION,
+# which for failback is the PRIMARY. Applied on the PRIMARY context (kind-primary)
+# by scripts/failback-prepare.sh. Points at the primary's own embedded Kafka REST.
+apiVersion: platform.confluent.io/v1beta1
+kind: KafkaRestClass
+metadata:
+  name: primary-rest
+  namespace: confluent
+spec:
+  kafkaClusterRef:
+    name: kafka
+    namespace: confluent
+  kafkaRest:
+    endpoint: http://kafka.confluent.svc.cluster.local:8090
+    kafkaClusterID: "cHJpbWFyeURyQ2x1c3Rlcg"        # primary KRaft clusterID

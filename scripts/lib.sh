@@ -62,13 +62,30 @@ build_flink_image() {
 # SHARED external Postgres (the metadata-replication backbone) with secret
 # encryption enabled.
 #   $1 = context
-#   $2 = metadataSync (default true): the primary syncs/deploys apps from the
-#        catalog on startup; the secondary is installed with metadataSync=false
-#        so it stays inert (avoids install-time split-brain) before it is scaled to 0.
+#   $2 = metadataSync (default true): when false, CMF does NOT auto-deploy the shared
+#        catalog's apps on startup. BOTH sites use false here — every FlinkApplication
+#        is deployed explicitly (kubectl apply → CFK → CMF), so no CMF ever auto-deploys
+#        a stale/peer-authored spec. This is what keeps failover AND failback fully
+#        controlled and avoids split-brain on (re)activation.
 install_flink_stack() {
   local ctx="$1"
   local metadata_sync="${2:-true}"
   local cluster="${1#kind-}"
+
+  # Per-site CMF DB identity (the fence). Each site connects as its own login role
+  # so failover/failback can disable the losing site's role on the shared Postgres.
+  local db_user db_pw
+  case "$cluster" in
+    primary)   db_user="$CMF_DB_USER_PRIMARY";   db_pw="$CMF_DB_PW_PRIMARY";;
+    secondary) db_user="$CMF_DB_USER_SECONDARY"; db_pw="$CMF_DB_PW_SECONDARY";;
+    *)         db_user="$CMF_DB_USER";           db_pw="$CMF_DB_PASSWORD";;
+  esac
+
+  # This CMF must be able to connect to install/verify the catalog, so make sure
+  # this site's identity is ENABLED here (idempotent; keeps a re-run working even
+  # if the site was previously fenced — deploy-secondary re-fences the standby at
+  # the end). Only meaningful for primary/secondary; a no-op otherwise.
+  case "$cluster" in primary|secondary) unfence_site "$cluster" >/dev/null 2>&1 || true;; esac
 
   echo "[$ctx] Installing cert-manager ${CERT_MANAGER_VERSION}"
   kubectl --context "$ctx" apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
@@ -115,11 +132,11 @@ install_flink_stack() {
   #              secrets stored in the SHARED database.
   echo "[$ctx] Creating the CMF secrets (cmf-db + cmf-enc)"
   kubectl --context "$ctx" -n "$CONFLUENT_NS" create secret generic cmf-db \
-    --from-literal=password="$CMF_DB_PASSWORD" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
+    --from-literal=password="$db_pw" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
   kubectl --context "$ctx" -n "$CONFLUENT_NS" create secret generic cmf-enc \
     --from-literal=key="$CMF_ENCRYPTION_KEY" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
 
-  echo "[$ctx] Installing CMF ${CMF_VERSION} on shared Postgres (${POSTGRES_JDBC_HOST}:${POSTGRES_PORT}/${CMF_DB_NAME}, metadataSync=${metadata_sync})"
+  echo "[$ctx] Installing CMF ${CMF_VERSION} on shared Postgres (${POSTGRES_JDBC_HOST}:${POSTGRES_PORT}/${CMF_DB_NAME} as '${db_user}', metadataSync=${metadata_sync})"
   helm --kube-context "$ctx" upgrade --install cmf confluentinc/confluent-manager-for-apache-flink \
     --version "$CMF_VERSION" --namespace "$CONFLUENT_NS" \
     --set cmf.k8s.metadataSync="$metadata_sync" \
@@ -128,7 +145,7 @@ install_flink_stack() {
     --set cmf.database.jdbc.url="$POSTGRES_JDBC_HOST" \
     --set cmf.database.jdbc.port="$POSTGRES_PORT" \
     --set cmf.database.jdbc.database="$CMF_DB_NAME" \
-    --set cmf.database.jdbc.user="$CMF_DB_USER" \
+    --set cmf.database.jdbc.user="$db_user" \
     --set cmf.database.jdbc.password.kubernetesSecretName=cmf-db \
     --set cmf.database.jdbc.password.kubernetesSecretProperty=password \
     --set encryption.enabled=true \
@@ -208,17 +225,26 @@ latest_savepoint_path() {
 # pods: a second JVM there exceeds their memory limit and the OOM killer takes
 # the pod down. A separate pod has its own memory; LOG_DIR=/tmp avoids the
 # read-only-logdir noise.
+#   $4 = mode: "beginning" (default) reads from the topic's start; "latest" reads
+#        only NEW records produced after the consumer attaches. Use "latest" to sample
+#        a job's CURRENT output: an upsert/compacted topic like event-aggregates keeps
+#        its whole history, so "--from-beginning" would return the OLDEST rows (stale
+#        pre-outage values) rather than the live per-user counts.
 avro_consume() {
   local ctx="$1"
   local topic="$2"
   local n="${3:-6}"
+  local mode="${4:-beginning}"
+  local begin="--from-beginning"
+  [[ "$mode" == "latest" ]] && begin=""
+  # shellcheck disable=SC2086  # $begin is intentionally either empty or a single flag
   kubectl --context "$ctx" -n "$CONFLUENT_NS" run "avro-viewer-$$-$RANDOM" --rm -i --restart=Never \
     --image="confluentinc/cp-schema-registry:${CP_IMAGE_TAG}" \
     --env LOG_DIR=/tmp --env KAFKA_HEAP_OPTS=-Xmx256m --command -- \
     kafka-avro-console-consumer \
       --bootstrap-server kafka.confluent.svc.cluster.local:9071 \
       --formatter-property schema.registry.url=http://schemaregistry.confluent.svc.cluster.local:8081 \
-      --topic "$topic" --from-beginning --max-messages "$n" --timeout-ms 40000 2>/dev/null
+      --topic "$topic" $begin --max-messages "$n" --timeout-ms 45000 2>/dev/null
 }
 
 # One "userid=<id> field=<value> ..." line PER USER (deduped, latest value wins)
@@ -231,9 +257,11 @@ avro_consume() {
 #    N; unwrap it to its single value.
 #  - drop any line that is not a JSON object before it reaches jq (a stray CLI
 #    banner on stdout would otherwise abort the whole jq parse).
-# We sample 50 messages (not a handful) because the demo's userid keyspace is only
-# 10 values (user-0..user-9); deduping to the LATEST row per user and sorting by
-# userid is what makes the before/after comparison stable and complete.
+# We read the LATEST records (mode=latest) — event-aggregates is a keyed upsert topic
+# that keeps its whole history, so reading from the beginning would return stale
+# pre-outage rows instead of the job's current per-user counts. Sampling a large
+# window and deduping to the LATEST row per user (keyspace is only user-0..user-9)
+# makes the before/after comparison reflect real, current state.
 sample_upsert_rows() {
   local ctx="$1"
   local topic="$2"
@@ -243,9 +271,87 @@ sample_upsert_rows() {
   for f in "$@"; do
     filter="${filter} + \" ${f}=\" + ((.${f} | if type == \"object\" then (to_entries[0].value) else . end) | tostring)"
   done
-  avro_consume "$ctx" "$topic" 50 \
+  avro_consume "$ctx" "$topic" 150 latest \
     | grep -E '^\{.*\}$' \
     | jq -r "$filter" 2>/dev/null \
     | awk '{ uid=$1; sub(/^userid=/,"",uid); latest[uid]=$0 } END { for (u in latest) print latest[u] }' \
     | sort
+}
+
+# --- DR FENCE -----------------------------------------------------------------
+# The single-active invariant is enforced at the ALWAYS-UP shared-services layer:
+# the active site is the one whose MinIO user + Postgres role are ENABLED. Fencing
+# a site disables both, so a site that returns at any time (even a hard-down one
+# that came back unannounced) cannot write shared state (MinIO) or the shared CMF
+# catalog (Postgres). Host tooling keeps using root minioadmin + the local-socket
+# 'cmf' superuser, so status/orchestration are unaffected by a fence.
+
+# Map "primary|secondary" → its MinIO user + Postgres role.
+_site_ids() {   # sets globals _MU (minio user) and _CU (cmf db role)
+  case "$1" in
+    primary)   _MU="$MINIO_USER_PRIMARY";   _CU="$CMF_DB_USER_PRIMARY";;
+    secondary) _MU="$MINIO_USER_SECONDARY"; _CU="$CMF_DB_USER_SECONDARY";;
+    *) echo "[ERROR] unknown site '$1' (expected primary|secondary)" >&2; return 1;;
+  esac
+}
+
+# fence_site "primary|secondary" → make that site inert on the shared services.
+fence_site() {
+  local _MU _CU; _site_ids "$1" || return 1
+  MC admin user disable local "$_MU" >/dev/null 2>&1 || true
+  docker exec -i postgres psql -U "$CMF_DB_USER" -d "$CMF_DB_NAME" >/dev/null 2>&1 <<SQL || true
+ALTER ROLE ${_CU} NOLOGIN;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='${_CU}';
+SQL
+  # Verify the MinIO fence (it must be provable before we rely on it).
+  if MC admin user info local "$_MU" 2>/dev/null | grep -qi 'disabled'; then
+    echo "   ✅ fenced '$1' (MinIO user $_MU disabled, role $_CU NOLOGIN)"
+  else
+    echo "   ⚠️  could not confirm MinIO user $_MU is disabled — check the shared MinIO"
+  fi
+}
+
+# unfence_site "primary|secondary" → let that site act on the shared services.
+unfence_site() {
+  local _MU _CU; _site_ids "$1" || return 1
+  MC admin user enable local "$_MU" >/dev/null 2>&1 || true
+  docker exec -i postgres psql -U "$CMF_DB_USER" -d "$CMF_DB_NAME" \
+    -c "ALTER ROLE ${_CU} LOGIN;" >/dev/null 2>&1 || true
+  echo "   ✅ enabled '$1' (MinIO user $_MU enabled, role $_CU LOGIN)"
+}
+
+# reset_flinkapp "kind-primary|kind-secondary" → tear down 'flink-app' on a cluster
+# ROBUSTLY and CMF-independently, so it never deadlocks on the CFK finalizer (which
+# normally needs a healthy CMF — not guaranteed when a site is fenced/activating).
+# Force-clears the FlinkApplication + native FlinkDeployment finalizers, waits for the
+# Flink pods to go, and deletes the stale Kubernetes-HA ConfigMaps (labelled
+# app=flink-app) so the NEXT deploy restores from initialSavepointPath, not old HA.
+# It touches only Kubernetes objects — MinIO savepoint/checkpoint blobs are preserved.
+reset_flinkapp() {
+  local ctx="$1" i n
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" delete flinkapplication flink-app --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" patch  flinkapplication flink-app --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null 2>&1 || true
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" delete flinkdeployment  flink-app --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" patch  flinkdeployment  flink-app --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null 2>&1 || true
+  for i in $(seq 1 40); do
+    n=$(kubectl --context "$ctx" -n "$CONFLUENT_NS" get pods --no-headers 2>/dev/null | grep -c 'flink-app' || true)
+    [[ "${n:-0}" -eq 0 ]] && break
+    sleep 3
+  done
+  # Stale Kubernetes-HA ConfigMaps (leader/checkpoint pointers) are labelled
+  # app=flink-app; removing them forces a clean restore from the savepoint.
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" delete configmap -l app=flink-app --ignore-not-found >/dev/null 2>&1 || true
+  echo "   ✅ reset flink-app on '$ctx' (CR + FlinkDeployment + HA config maps cleared; pods drained)"
+}
+
+# fence_state "primary|secondary" → prints "enabled" or "fenced" (for status.sh).
+fence_state() {
+  local _MU _CU; _site_ids "$1" || { echo unknown; return; }
+  local m p
+  MC admin user info local "$_MU" 2>/dev/null | grep -qi 'disabled' && m=fenced || m=enabled
+  p=$(docker exec postgres psql -U "$CMF_DB_USER" -d "$CMF_DB_NAME" -tAc \
+        "select rolcanlogin from pg_roles where rolname='${_CU}';" 2>/dev/null | tr -d '[:space:]')
+  [[ "$p" == "t" ]] && p=enabled || p=fenced
+  # A site is fully active only when BOTH are enabled.
+  [[ "$m" == enabled && "$p" == enabled ]] && echo "enabled" || echo "fenced"
 }

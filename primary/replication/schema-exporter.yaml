@@ -1,0 +1,21 @@
+# REVERSE (failback) Schema Exporter: SECONDARY SR → PRIMARY SR. The mirror image
+# of secondary/replication/schema-exporter.yaml. It is a SOURCE-side resource, so —
+# like the forward one, which is applied on the primary — this is applied on the
+# SOURCE context, which for the reverse direction is the SECONDARY (kind-secondary),
+# by scripts/failback-prepare.sh. The primary SR is already importer-enabled
+# (enableSchemaImporter: true in primary/cp/kafka.yaml).
+apiVersion: platform.confluent.io/v1beta1
+kind: SchemaExporter
+metadata:
+  name: secondary-to-primary
+  namespace: confluent
+spec:
+  contextType: NONE
+  subjects:
+    - "*"
+  sourceCluster:
+    schemaRegistryRest:
+      endpoint: http://schemaregistry.confluent.svc.cluster.local:8081   # secondary SR (local)
+  destinationCluster:
+    schemaRegistryRest:
+      endpoint: http://primary-control-plane:30081                       # primary SR NodePort

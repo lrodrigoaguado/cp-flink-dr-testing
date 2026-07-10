@@ -48,6 +48,12 @@ pr=$(kubectl --context "$PRIMARY_CTX"   -n "$CONFLUENT_NS" get deploy "$CMF_DEPL
 sr=$(kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" get deploy "$CMF_DEPLOYMENT" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
 echo "   primary CMF ready replicas=${pr:-0}   secondary CMF ready replicas=${sr:-0}"
 echo "   (steady state: primary=1 ACTIVE, secondary=0 DORMANT; after failover they swap)"
+echo
+echo ">>> Fence state (shared-service identities — the DR fence enforcing single-active):"
+pfence=$(fence_state primary); sfence=$(fence_state secondary)
+echo "   primary=${pfence}   secondary=${sfence}   (enabled == active site; fenced == inert standby)"
+echo "   A returning-but-FENCED site (e.g. the primary after a failover) is EXPECTED, not a fault:"
+echo "   its CMF/Flink cannot authenticate to the shared services, so it cannot cause split-brain."
 
 echo ""
 echo "=================================================================="

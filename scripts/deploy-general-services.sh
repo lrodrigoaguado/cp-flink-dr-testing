@@ -55,6 +55,35 @@ if ! docker exec postgres pg_isready -U "$CMF_DB_USER" -d "$CMF_DB_NAME" >/dev/n
   exit 1
 fi
 
+# --- Per-site identities: the DR FENCE ---------------------------------------
+# The active site is the one whose shared-service identity is ENABLED. Failover/
+# failback disables the losing site's identity here (on the always-up shared
+# services), so a site that returns at any time cannot write shared state/catalog.
+echo ""
+echo ">>> Creating per-site MinIO users (the DR fence identities)"
+MC admin user add    local "$MINIO_USER_PRIMARY"   "$MINIO_PW_PRIMARY"   >/dev/null 2>&1 || true
+MC admin user add    local "$MINIO_USER_SECONDARY" "$MINIO_PW_SECONDARY" >/dev/null 2>&1 || true
+MC admin policy attach local readwrite --user "$MINIO_USER_PRIMARY"   >/dev/null 2>&1 || true
+MC admin policy attach local readwrite --user "$MINIO_USER_SECONDARY" >/dev/null 2>&1 || true
+echo "   MinIO users: $MINIO_USER_PRIMARY, $MINIO_USER_SECONDARY (policy: readwrite)"
+
+echo ">>> Asserting per-site Postgres roles on the shared '$CMF_DB_NAME' catalog"
+# Idempotent: the init mount created these on a fresh volume; re-assert from
+# versions.env so re-runs (and non-fresh volumes) stay correct. 'cmf' is the DB
+# owner; each role logs in but SET role TO cmf so all objects are owned by 'cmf'.
+docker exec -i postgres psql -v ON_ERROR_STOP=0 -U "$CMF_DB_USER" -d "$CMF_DB_NAME" >/dev/null 2>&1 <<SQL || true
+DO \$\$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='${CMF_DB_USER_PRIMARY}')   THEN CREATE ROLE ${CMF_DB_USER_PRIMARY}   LOGIN; END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='${CMF_DB_USER_SECONDARY}') THEN CREATE ROLE ${CMF_DB_USER_SECONDARY} LOGIN; END IF;
+END \$\$;
+ALTER ROLE ${CMF_DB_USER_PRIMARY}   LOGIN PASSWORD '${CMF_DB_PW_PRIMARY}';
+ALTER ROLE ${CMF_DB_USER_SECONDARY} LOGIN PASSWORD '${CMF_DB_PW_SECONDARY}';
+GRANT ${CMF_DB_USER} TO ${CMF_DB_USER_PRIMARY}, ${CMF_DB_USER_SECONDARY};
+ALTER ROLE ${CMF_DB_USER_PRIMARY}   IN DATABASE ${CMF_DB_NAME} SET role TO ${CMF_DB_USER};
+ALTER ROLE ${CMF_DB_USER_SECONDARY} IN DATABASE ${CMF_DB_NAME} SET role TO ${CMF_DB_USER};
+SQL
+echo "   Postgres roles: $CMF_DB_USER_PRIMARY, $CMF_DB_USER_SECONDARY (members of owner '$CMF_DB_USER')"
+
 # What was deployed
 echo ""
 echo ">>> What was deployed"

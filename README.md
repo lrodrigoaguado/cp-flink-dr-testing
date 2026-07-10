@@ -31,7 +31,12 @@
   - [Stage 2 · Steady state](#stage-2--steady-state)
   - [Stage 3 · Outage \& failover](#stage-3--outage--failover)
   - [Stage 4 · Stabilized on the secondary](#stage-4--stabilized-on-the-secondary)
-  - [Stage 5 · Cleanup](#stage-5--cleanup)
+  - [Stage 5 · Failback (the primary comes back)](#stage-5--failback-the-primary-comes-back)
+    - [5a · The primary returns — and is safely fenced](#5a--the-primary-returns--and-is-safely-fenced)
+    - [5b · Reconcile the primary and catch it up](#5b--reconcile-the-primary-and-catch-it-up)
+    - [5c · Cut over to the primary](#5c--cut-over-to-the-primary)
+    - [5d · Verify continuity](#5d--verify-continuity)
+  - [Stage 6 · Cleanup](#stage-6--cleanup)
   - [Reference](#reference)
     - [How the two clusters talk](#how-the-two-clusters-talk)
 
@@ -77,8 +82,14 @@ CP Flink adds two more repositories that we need to care about:
 2. **Job state** → checkpoints / savepoints in **MinIO** (shared). The FlinkApplication can resume
    from a retained checkpoint or a raw `s3a://…` path.
 
-> 🔑 **Active/passive.** Two live CMF instances against one shared database could have unexpected consequences, since both would reconcile and run the jobs (split-brain). The demo keeps **exactly
-> one CMF live at a time: the secondary CMF is scaled to 0 replicas until failover.
+> 🔑 **Active/passive, enforced by a fence.** Two live CMF instances against one shared database — or
+> two Flink jobs writing one shared state store — would corrupt each other (split-brain). The demo keeps
+> **exactly one active site at a time**, and enforces it where it cannot fail: *the active site is the one
+> whose shared-service identity is enabled.* Each site has its own MinIO user and Postgres login role;
+> failover/failback **disables the losing site's identity** on the always-up MinIO + Postgres. So a site
+> that comes back **at any moment, even unannounced**, is inert — its CMF cannot reach the catalog and its
+> Flink cannot reach the state store — and cannot cause split-brain until a controlled failback re-enables
+> it. (The secondary CMF is also scaled to 0 while dormant.) See [Stage 5 · Failback](#stage-5--failback-the-primary-comes-back).
 
 ## Why only a FlinkApplication (and not SQL Statements)
 
@@ -207,22 +218,20 @@ And as soon as possible, so that your RPO keeps as low as possible, you want to 
 
 The script will:
 
-- first, make sure that the primary CMF is unreachable, to avoid a split-brain scenario.
+- first, **fence the primary at the shared-services layer** — disable its MinIO user and Postgres role on the always-up MinIO + Postgres. This is the split-brain guard, and unlike scaling the (already-dead) primary CMF it holds **even if the primary later comes back unannounced**: its CMF cannot reach the catalog and its Flink cannot reach the state store. (If the primary is still reachable, its CMF is also scaled to 0.)
 - promote the 'events' topic in the secondary environment from mirror-topic to standard topic, so that it is writeable, and start the Datagen connector to start generating information,
-- activate the CMF in the secondary cluster, by scaling it to 1.
+- enable the secondary's shared-service credentials and activate its CMF, by scaling it to 1.
 - deploy the Flink entities
 
 The secondary CMF is started with `metadataSync=false` so that it does not automatically start any process, since it would start it fresh. Instead, it keeps it to false to have full control of the failover process, and leverages `job.initialSavepointPath` and the shared access to the savepoint in the object store to resume the processing where it left off.
 
-Finally, **check the status of the processes accesing the Control Center** on the secondary environment at http://localhost:9022, or run the verify script:
+Finally, **check the status of the processes in the secondary environment by accesing the Control Center** at http://localhost:9022, or run the verify script:
 
 ```bash
 ./scripts/failover-verify.sh
 ```
 
-The verify script's **step 1** confirms `events` keeps **growing** (the promoted topic is now produced
-locally), and **step 2** prints *every* tracked user's restored counter next to its pre-outage value,
-e.g.:
+The verify script's **step 1** confirms `events` keeps **growing** (the promoted topic is now produced locally), and **step 2** prints *every* tracked user's restored counter next to its pre-outage value, e.g.:
 
 ```text
 AFTER  (secondary) : userid=user-0 event_count=52 total_amount=2610
@@ -233,8 +242,7 @@ AFTER  (secondary) : userid=user-2 event_count=51 total_amount=2540
 BEFORE (primary)   : userid=user-2 event_count=49 total_amount=2455   ← same user, continuing ✅
 ```
 
-Each user's count picks up from its pre-outage total instead of resetting to 1 — the demo's proof that
-the job **resumed exactly where it left off**, shown per user rather than merely asserted.
+Each user's count picks up from its pre-outage total instead of resetting to 1, the demo's proof that the job **resumed exactly where it left off**, shown per user rather than merely asserted.
 
 ---
 
@@ -255,7 +263,77 @@ the running state survived the loss of the primary.
 
 ---
 
-## Stage 5 · Cleanup
+## Stage 5 · Failback (the primary comes back)
+
+Sooner or later the infrastructure team repairs the primary site and powers it back on, often
+**without warning**. Failover alone does not cover this: without a durable fence, a returning primary
+would restart every application it had, collide with the live secondary on the **shared** state store,
+CMF catalog, and topic names, and cause a three-layer split-brain. This stage shows how the demo makes
+the return **safe by construction** and then performs a controlled **failback** to the primary.
+
+### 5a · The primary returns — and is safely fenced
+
+Bring the primary back exactly as an operator would:
+
+```bash
+docker start primary-control-plane
+```
+
+Everything on the primary restarts, but it comes back **fenced**: at failover, its MinIO user and
+Postgres role were disabled on the always-up shared services, so its CMF cannot reach the catalog and
+its Flink cannot reach the state store. It produces only to its own *local* `events` island (harmless).
+Confirm with:
+
+```bash
+./scripts/status.sh
+```
+
+The **fence state** section shows `primary=fenced   secondary=enabled`, and the secondary is still the
+sole active site. There is **no split-brain**, since the returning primary cannot write any shared resource.
+
+### 5b · Reconcile the primary and catch it up
+
+When you are ready to move back, reconcile the returned primary: drop its divergent island and establish
+**reverse replication** (the primary now pulls `events` from the secondary, offset-preserving) so it
+catches up on everything produced during the outage. The primary stays fenced throughout — this phase is
+Kafka-only and cannot cause split-brain.
+
+```bash
+./scripts/failback-prepare.sh
+```
+
+It gates on the primary having caught up before you continue (`--force` overrides).
+
+### 5c · Cut over to the primary
+
+This is the switch operation, which represents the reverse of the failover takeover process. It stops the
+secondary site by stopping its producer and creating a final savepoint. It then promotes the primary's events
+topic, fences the secondary before activating the primary (ensuring that there is never a point at which
+both sites are writing simultaneously), clears the primary's stale Flink HA metadata, resumes the job on
+the primary from the secondary's final savepoint, and finally re-enables forward DR, leaving the secondary
+as the dormant standby once again.
+
+```bash
+./scripts/failback-cutover.sh
+```
+
+### 5d · Verify continuity
+
+Finally, verify if everything went right by running:
+
+```bash
+./scripts/failback-verify.sh
+```
+
+As in the failover verify, each user's aggregate **continues** from its pre-cutover value rather than
+resetting to 1, confirming that the state crossed back cleanly. Run `./scripts/status.sh` to confirm the
+environment is back to the original steady state: `primary=enabled` (active), `secondary=fenced` (dormant
+standby), the forward mirror re-armed. The lifecycle is fully **symmetric and repeatable** — you can fail
+over and back as many times as you like.
+
+---
+
+## Stage 6 · Cleanup
 
 Delete both kind clusters, the shared network, and the shared services (MinIO **and** Postgres, with
 their volumes):

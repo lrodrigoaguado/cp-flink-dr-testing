@@ -1,0 +1,29 @@
+# REVERSE (failback) Cluster Link: the PRIMARY pulls topic data from the SECONDARY.
+# The mirror image of secondary/replication/cluster-link.yaml — source/destination
+# and cluster IDs are swapped. Applied on the PRIMARY context (kind-primary) by
+# scripts/failback-prepare.sh, once the secondary's `events` is writable (post-failover)
+# and the primary's local `events` has been removed (a mirror cannot be created over
+# an existing topic).
+#
+# Like the forward link it is OFFSET-PRESERVING, so the primary's `events` mirror
+# reuses the secondary's offsets — which is what lets the failback restore (from the
+# secondary's final savepoint) resume at the right position on the primary.
+#
+# Applied on the PRIMARY cluster.
+apiVersion: platform.confluent.io/v1beta1
+kind: ClusterLink
+metadata:
+  name: secondary-link
+  namespace: confluent
+spec:
+  destinationKafkaCluster:
+    bootstrapEndpoint: kafka.confluent.svc.cluster.local:9071
+    kafkaRestClassRef:
+      name: primary-rest
+  sourceKafkaCluster:
+    bootstrapEndpoint: secondary-control-plane:30192   # secondary external listener over kind-shared
+    clusterID: "c2Vjb25kYXJ5RHJDbHN0cg"                # secondary KRaft clusterID
+  mirrorTopics:
+    - name: events            # input stream only; the primary's output stays local
+  configs:
+    consumer.offset.sync.enable: "false"
