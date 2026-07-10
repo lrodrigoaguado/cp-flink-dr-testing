@@ -49,17 +49,17 @@ simulate a production site and its disaster-recovery site. Alongside them, a set
 services** (reachable from both clusters) provides the two things a Flink workload needs to
 survive losing a whole cluster:
 
-- **MinIO** — object storage for Flink **checkpoints + savepoints** (the job *state*).
-- **Postgres** — the **CMF metadata database**, pointed at by *both* clusters' CMF. It holds the
+- **MinIO**: object storage for Flink **checkpoints + savepoints** (the job *state*).
+- **Postgres**: the **CMF metadata database**, pointed at by *both* clusters' CMF. It holds the
   control-plane *catalog*: environments, applications, and their savepoint references. Because
   both CMFs share this one database, the secondary already knows everything the primary
-  authored — **no metadata replication needed**.
+  authored, **no metadata replication needed**.
 
 ![alt text](images/image1.png)
 
 ## The Processing
 
-On top of the pillars, the primary runs a small, deliberately **stateful** Flink workload — an
+On top of the pillars, the primary runs a small, deliberately **stateful** Flink workload, an
 **aggregator** ([dr-job.sql](flink-sql/flink-sql-runner-example/sql-scripts/dr-job.sql)): a
 `FlinkApplication` reading Avro `events`, keeping a per-user running `count` + `sum`, writing Avro
 `event-aggregates`. Those totals are the **state** that must survive:
@@ -82,29 +82,34 @@ CP Flink adds two more repositories that we need to care about:
 2. **Job state** → checkpoints / savepoints in **MinIO** (shared). The FlinkApplication can resume
    from a retained checkpoint or a raw `s3a://…` path.
 
-> 🔑 **Active/passive, enforced by a fence.** Two live CMF instances against one shared database — or
-> two Flink jobs writing one shared state store — would corrupt each other (split-brain). The demo keeps
+> 🔑 **Active/passive, enforced by a fence.** Two live CMF instances against one shared database, or
+> two Flink jobs writing one shared state store, would corrupt each other (split-brain). The demo keeps
 > **exactly one active site at a time**, and enforces it where it cannot fail: *the active site is the one
 > whose shared-service identity is enabled.* Each site has its own MinIO user and Postgres login role;
 > failover/failback **disables the losing site's identity** on the always-up MinIO + Postgres. So a site
-> that comes back **at any moment, even unannounced**, is inert — its CMF cannot reach the catalog and its
-> Flink cannot reach the state store — and cannot cause split-brain until a controlled failback re-enables
+> that comes back **at any moment, even unannounced**, is inert, its CMF cannot reach the catalog and its
+> Flink cannot reach the state store, and cannot cause split-brain until a controlled failback re-enables
 > it. (The secondary CMF is also scaled to 0 while dormant.) See [Stage 5 · Failback](#stage-5--failback-the-primary-comes-back).
 
 ## Why only a FlinkApplication (and not SQL Statements)
 
 CP Flink can run a workload two ways: as a **`FlinkApplication`** (a packaged job whose state lives
-in checkpoints/savepoints, as used here) or as SQL **`FlinkStatement`s** that CMF compiles and runs on a **`FlinkComputePool`**. This demo deliberately uses **only the FlinkApplication**, because a
+in checkpoints/savepoints, as used here) or as SQL **`FlinkStatement`s** that CMF compiles and runs on a 
+**`FlinkComputePool`**. This demo deliberately uses **only the FlinkApplication**, because a
 Statement's *state* cannot yet survive a cross-CMF failover:
 
 - The **compute pool** is just metadata in the shared catalog, so recreating it on the secondary is
-  trivial — that part fails over fine.
+  trivial. That part fails over fine.
 - The **problem is the state.** A Statement's savepoint is bound to the **compiled query plan** CMF
-  generated for that SQL. When a *different* CMF instance recompiles the same SQL on the secondary, it can produce a **different compiled plan** (it depends on parameters beyond the SQL text itself), and a savepoint taken against the old plan is **not compatible** with the new one — so the restored Statement cannot resume from its state.
-- Confluent is addressing this with a **carry-over offsets** capability that is **not yet available**.
+  generated for that SQL. When a *different* CMF instance recompiles the same SQL on the secondary, it can
+  produce a **different compiled plan** (it depends on parameters beyond the SQL text itself), and a savepoint
+  taken against the old plan is **not compatible** with the new one, so the restored Statement cannot resume
+  from its state.
 
 Until that ships, a Statement failed over to another CMF would have to **start from scratch** rather
-than continue, which would break the "resume exactly where it left off" guarantee this demo exists to prove. So the demo stays on the FlinkApplication path, which works end-to-end today; the Statement scenario can be added once carry-over offsets lands.
+than continue, which would break the "resume exactly where it left off" guarantee this demo exists to 
+prove. So the demo stays on the FlinkApplication path, which works end-to-end today; the Statement 
+scenario can be added once carry-over offsets lands.
 
 ## Prerequisites
 
@@ -144,17 +149,25 @@ FlinkApplication, so expect it to take several minutes to complete:
 
 The script will notify each step it takes and will present a final summary of the primary environment.
 
-Notice that [flink-application.yaml](primary/flink/flink-application.yaml) defines `execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION`, which is the Flink config key that controls what happens to externalized checkpoints when a job terminates. With the value `RETAIN_ON_CANCELLATION` it keeps the checkpoint in the storage on cancellation and failure, which is essential for our Disaster Recovery Scenario.
+Notice that [flink-application.yaml](primary/flink/flink-application.yaml) defines
+`execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION`, which is the Flink
+config key that controls what happens to externalized checkpoints when a job terminates. With the value
+`RETAIN_ON_CANCELLATION` it keeps the checkpoint in the storage on cancellation and failure, which is
+essential for our Disaster Recovery Scenario.
 
 ### 1c · Secondary cluster (the dormant standby)
 
-Run the following script to spin up the secondary environment. As previously, the script will notify each step it takes and will present a final summary of the primary environment. This script will also take several minutes to complete.
+Run the following script to spin up the secondary environment. As previously, the script will notify each
+step it takes and will present a final summary of the primary environment. This script will also take
+several minutes to complete.
 
 ```bash
 ./scripts/deploy-secondary.sh
 ```
 
-The secondary environment has no Datagen connector deployed (but Connect is deployed and the Datagen connector image is built) and the CMF is configured to point at the same PostgeSQL metadata database and Min.io object storage bucket as the CMF in the Primary cluster, but scaled to 0.
+The secondary environment has no Datagen connector deployed (but Connect is deployed and the Datagen connector
+image is built) and the CMF is configured to point at the same PostgeSQL metadata database and Min.io object
+storage bucket as the CMF in the Primary cluster, but scaled to 0.
 
 ---
 
@@ -192,7 +205,9 @@ the two data invariants, `events` offsets match, and `events-value` schema id ma
 
 ## Stage 3 · Outage & failover
 
-Before simulating the outage, let the primary run for some minutes, so that it generates enough information in the topic fed by the Flink job. When you are ready to simulate the outage, check that the steady situation in the primary cluster is generating all the recovery data that will be needed in the failover process:
+Before simulating the outage, let the primary run for some minutes, so that it generates enough information
+in the topic fed by the Flink job. When you are ready to simulate the outage, check that the steady situation
+in the primary cluster is generating all the recovery data that will be needed in the failover process:
 
 ```bash
 ./scripts/primary-status-checkpoint.sh
@@ -210,7 +225,8 @@ Suddenly the primary cluster is gone. Simulate it by running the following comma
 docker stop primary-control-plane
 ```
 
-And as soon as possible, so that your RPO keeps as low as possible, you want to run your failover procedures to shift the workloads to the secondary cluster. Run this script to perform it:
+And as soon as possible, so that your RPO keeps as low as possible, you want to run your failover procedures
+to shift the workloads to the secondary cluster. Run this script to perform it:
 
 ```bash
 ./scripts/failover-takeover.sh
@@ -218,7 +234,7 @@ And as soon as possible, so that your RPO keeps as low as possible, you want to 
 
 The script will:
 
-- first, **fence the primary at the shared-services layer** — disable its MinIO user and Postgres role on the always-up MinIO + Postgres. This is the split-brain guard, and unlike scaling the (already-dead) primary CMF it holds **even if the primary later comes back unannounced**: its CMF cannot reach the catalog and its Flink cannot reach the state store. (If the primary is still reachable, its CMF is also scaled to 0.)
+- first, **fence the primary at the shared-services layer**: disable its MinIO user and Postgres role on the always-up MinIO + Postgres. This is the split-brain guard, and unlike scaling the (already-dead) primary CMF it holds **even if the primary later comes back unannounced**: its CMF cannot reach the catalog and its Flink cannot reach the state store. (If the primary is still reachable, its CMF is also scaled to 0.)
 - promote the 'events' topic in the secondary environment from mirror-topic to standard topic, so that it is writeable, and start the Datagen connector to start generating information,
 - enable the secondary's shared-service credentials and activate its CMF, by scaling it to 1.
 - deploy the Flink entities
@@ -258,7 +274,7 @@ happened.
 ```
 
 The FlinkApplication now shows under **SECONDARY**, the active CMF is the secondary (ready=1, primary=0),
-and `event-aggregates` keeps advancing with the **restored** per-user counts (they don't reset to 1) —
+and `event-aggregates` keeps advancing with the **restored** per-user counts (they don't reset to 1),
 the running state survived the loss of the primary.
 
 ---
@@ -295,7 +311,7 @@ sole active site. There is **no split-brain**, since the returning primary canno
 
 When you are ready to move back, reconcile the returned primary: drop its divergent island and establish
 **reverse replication** (the primary now pulls `events` from the secondary, offset-preserving) so it
-catches up on everything produced during the outage. The primary stays fenced throughout — this phase is
+catches up on everything produced during the outage. The primary stays fenced throughout. This phase is
 Kafka-only and cannot cause split-brain.
 
 ```bash
