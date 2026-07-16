@@ -22,7 +22,9 @@ spec:
         enabled: false
   podTemplate:
     resources:
-      limits: {memory: 768Mi, cpu: 400m}
+      # No CPU limit → JVMs burst freely at boot on this multi-core host; requests
+      # still gate scheduling, and the memory limit stays as the heap ceiling CFK derives.
+      limits: {memory: 768Mi}
       requests: {memory: 256Mi, cpu: 75m}
   configOverrides:
     server:
@@ -41,7 +43,7 @@ spec:
     init: confluentinc/confluent-init-container:3.3.0
   podTemplate:
     resources:
-      limits: {memory: 1536Mi, cpu: 1000m}
+      limits: {memory: 2048Mi}          # +512Mi heap headroom (most GC-bound JVM); no CPU limit
       requests: {memory: 768Mi, cpu: 300m}
   listeners:
     internal:
@@ -107,7 +109,7 @@ spec:
     init: confluentinc/confluent-init-container:3.3.0
   podTemplate:
     resources:
-      limits: {memory: 512Mi, cpu: 400m}
+      limits: {memory: 512Mi}           # no CPU limit
       requests: {memory: 256Mi, cpu: 100m}
     probe:
       startup:

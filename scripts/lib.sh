@@ -47,13 +47,75 @@ kind_load_retry() {
   return 1
 }
 
+# Side-load images pre-cached by scripts/load_images.sh (docker-images/*.tar) into a
+# freshly created kind cluster, BEFORE its workloads are applied, so kubelet finds
+# them locally instead of pulling from a registry (faster start-up; survives weak/no
+# wifi). Best-effort and a NO-OP when the cache is empty -- i.e. when the user never
+# ran "scripts/load_images.sh download" -- so the normal path is never slowed or
+# broken. Honors the images.txt format: entries after the "#@host-only" marker are
+# docker-compose/node images and are NOT loaded into the cluster.
+preload_cached_images() {
+  local cluster="$1"
+  local image_file="${REPO_DIR}/scripts/images.txt"
+  local image_dir="${REPO_DIR}/docker-images"
+  [[ -f "$image_file" ]] || return 0
+  local tars=( "${image_dir}"/*.tar )
+  [[ -e "${tars[0]}" ]] || return 0            # cache empty -> nothing to preload
+
+  echo "[$cluster] Pre-loading cached images from docker-images/ (offline fast path)"
+  # First collect the in-cluster images (everything above the #@host-only marker) that
+  # we actually have a cached tar for, so we can show "n/total" progress while loading
+  # -- otherwise this ~4 GB import runs silently and looks hung.
+  local line host_section=false tar
+  local -a to_load=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"    # ltrim
+    line="${line%"${line##*[![:space:]]}"}"    # rtrim
+    [[ -z "$line" ]] && continue
+    if [[ "$line" == '#@host-only'* ]]; then host_section=true; continue; fi
+    [[ "$line" == \#* ]] && continue
+    $host_section && continue                  # host-only images never go into a cluster
+    tar="${image_dir}/$(printf '%s' "$line" | tr '/:' '_').tar"
+    [[ -f "$tar" ]] || continue
+    to_load+=( "$line" )
+  done < "$image_file"
+
+  local total=${#to_load[@]} n=0 loaded=0
+  # Guard the empty case: under `set -u` (bash <4.4, e.g. macOS /bin/bash 3.2) expanding
+  # an empty array errors, and there is nothing to load anyway.
+  if (( total == 0 )); then
+    echo "[$cluster] no cached in-cluster images matched; anything needed pulls normally"
+    return 0
+  fi
+  for line in "${to_load[@]}"; do
+    n=$((n + 1))
+    tar="${image_dir}/$(printf '%s' "$line" | tr '/:' '_').tar"
+    printf '[%s]   (%d/%d) loading %s\n' "$cluster" "$n" "$total" "$line"
+    if kind load image-archive "$tar" --name "$cluster" >/dev/null 2>&1; then
+      loaded=$((loaded + 1))
+    else
+      echo "[$cluster]   (${n}/${total}) could not side-load ${line} (kubelet will pull it)"
+    fi
+  done
+  echo "[$cluster] pre-loaded ${loaded}/${total} cached image(s); anything not cached pulls normally"
+  return 0
+}
+
 # Build the shared Flink SQL job image (mvn package + docker build). Done in a
 # subshell so the "cd" does not leak back to the caller.
 build_flink_image() {
+  # Skip the heavy mvn + docker build when the image is already present -- unless the
+  # caller forces a rebuild with FORCE_FLINK_REBUILD=1 (e.g. after changing dr-job.sql
+  # or the job source). Re-running a deploy therefore reuses the existing image.
+  if [[ "${FORCE_FLINK_REBUILD:-0}" != "1" ]] && docker image inspect flink-sql-runner-example:latest >/dev/null 2>&1; then
+    echo "Flink SQL runner image already present -- skipping build (set FORCE_FLINK_REBUILD=1 to rebuild)"
+    return 0
+  fi
   echo "Building Flink SQL runner image"
   (
     cd "${REPO_DIR}/flink-sql/flink-sql-runner-example" || exit 1
-    mvn -q clean package -DskipTests || exit 1
+    mvn -q package -DskipTests || exit 1        # no 'clean' -> incremental, faster rebuilds
     DOCKER_BUILDKIT=1 docker build . -t flink-sql-runner-example:latest || exit 1
   ) || return 1
 }
@@ -88,7 +150,23 @@ install_flink_stack() {
   case "$cluster" in primary|secondary) unfence_site "$cluster" >/dev/null 2>&1 || true;; esac
 
   echo "[$ctx] Installing cert-manager ${CERT_MANAGER_VERSION}"
-  kubectl --context "$ctx" apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
+  # Apply from a locally-cached manifest to avoid a GitHub fetch on every run (and to
+  # work offline). First run downloads it once to manifests/ and saves it; later runs
+  # apply the local copy. If the download fails, fall back to applying the URL directly.
+  local cm_url="https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+  local cm_manifest="${REPO_DIR}/manifests/cert-manager-${CERT_MANAGER_VERSION}.yaml"
+  if [[ ! -f "$cm_manifest" ]]; then
+    mkdir -p "${REPO_DIR}/manifests"
+    if ! curl -fsSL "$cm_url" -o "$cm_manifest"; then
+      echo "[$ctx] could not cache the cert-manager manifest -- applying directly from the URL"
+      rm -f "$cm_manifest"
+    fi
+  fi
+  if [[ -f "$cm_manifest" ]]; then
+    kubectl --context "$ctx" apply -f "$cm_manifest" >/dev/null
+  else
+    kubectl --context "$ctx" apply -f "$cm_url" >/dev/null
+  fi
 
   # Wait for the cert-manager webhook to have an endpoint before continuing.
   echo "[$ctx] Waiting for the cert-manager webhook to be reachable..."
@@ -172,13 +250,28 @@ patch_coredns() {
        ${sip} ${SECONDARY_CLUSTER}-control-plane
        fallthrough
     }"
+  # Insert the block verbatim right after the ".:53 {" server-block opener. awk
+  # copies the lines exactly as-is -- no line-continuation escaping -- so no stray
+  # backslashes ever leak into the Corefile. This matters: a single trailing "\"
+  # here makes CoreDNS fail to parse the whole Corefile and crash-loop, taking the
+  # cluster's DNS with it. Worse, a *running* CoreDNS tolerates a bad reload and
+  # keeps serving its last-good config, so the breakage stays hidden until a cold
+  # restart (e.g. `docker start` of the kind node) forces a fresh parse.
   local new
-  new=$(printf '%s\n' "$cur" | sed "/:53 {/a\\
-$(printf '%s' "$block" | sed 's/$/\\/')")
+  new=$(printf '%s\n' "$cur" | awk -v block="$block" '
+    { print }
+    /:53 \{/ && !inserted { print block; inserted=1 }')
   kubectl --context "$ctx" -n kube-system create configmap coredns --from-literal=Corefile="$new" \
      --dry-run=client -o yaml | kubectl --context "$ctx" -n kube-system apply -f - >/dev/null
   kubectl --context "$ctx" -n kube-system rollout restart deployment coredns >/dev/null
-  kubectl --context "$ctx" -n kube-system rollout status deployment coredns --timeout=120s >/dev/null
+  # Fail loudly if CoreDNS does not come back Ready: a malformed Corefile must never
+  # pass silently -- it would leave cluster DNS dead and every dependent pod
+  # crash-looping (with confusing UnknownHostException errors) later on.
+  if ! kubectl --context "$ctx" -n kube-system rollout status deployment coredns --timeout=120s >/dev/null; then
+    echo "[ERROR] [$ctx] CoreDNS did not become Ready after patching -- likely a malformed Corefile:" >&2
+    kubectl --context "$ctx" -n kube-system logs deployment/coredns --tail=20 >&2 || true
+    return 1
+  fi
   echo "[$ctx] CoreDNS patched with peer host entries"
 }
 

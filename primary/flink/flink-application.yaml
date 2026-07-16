@@ -36,11 +36,11 @@ spec:
   jobManager:
     resource:
       memory: 1024m
-      cpu: 500m
+      cpu: 1000m          # req==lim (operator-set); raised so the JM starts fast on this host
   taskManager:
     resource:
       memory: 2048m
-      cpu: 1000m
+      cpu: 2000m          # req==lim (operator-set); more CPU for job startup + throughput
     replicas: 1
   job:
     jarURI: local:///opt/flink/usrlib/sql-runner.jar

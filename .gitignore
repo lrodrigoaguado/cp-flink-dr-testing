@@ -1,6 +1,12 @@
 .DS_Store
 .vscode
 
+# Pre-pulled image tarballs cached by scripts/load_images.sh (never commit these).
+docker-images/
+
+# cert-manager manifest cached at deploy time by scripts/lib.sh (install_flink_stack).
+manifests/
+
 docs/
 .claude/
 CLAUDE.md

@@ -24,6 +24,7 @@
   - [How CP Flink DR works](#how-cp-flink-dr-works)
   - [Why only a FlinkApplication (and not SQL Statements)](#why-only-a-flinkapplication-and-not-sql-statements)
   - [Prerequisites](#prerequisites)
+    - [Optional: pre-load images for weak or offline networks](#optional-pre-load-images-for-weak-or-offline-networks)
   - [Stage 1 · Deploy the pillars](#stage-1--deploy-the-pillars)
     - [1a · Shared services (state + metadata backbone)](#1a--shared-services-state--metadata-backbone)
     - [1b · Primary cluster (the production site)](#1b--primary-cluster-the-production-site)
@@ -114,6 +115,22 @@ Two full CP + CP-Flink stacks, a Flink job, Control Center on both, an idle Conn
 plus MinIO + Postgres — give Docker at least **~24 GB RAM**. Versions are pinned in
 [versions.env](versions.env).
 
+### Optional: pre-load images for weak or offline networks
+
+The demo pulls a dozen-plus container images. To make start-up faster and resilient to weak or
+missing wifi, pre-download them once while you have good connectivity:
+
+```bash
+./scripts/load_images.sh download
+```
+
+This caches every image as a tarball under `docker-images/` (git-ignored). From then on,
+`deploy-primary.sh` and `deploy-secondary.sh` **automatically** side-load the cached images into each
+kind cluster right after creating it, so the deploy runs against the local cache instead of the
+network — no other change to the flow. Re-run `download` after bumping any version in
+[versions.env](versions.env); `./scripts/load_images.sh delete` clears the cache. Run the script with
+no arguments for an interactive menu (`download` / `load` / `delete`).
+
 ---
 
 ## Stage 1 · Deploy the pillars
@@ -170,11 +187,9 @@ Port-forward the UIs to access the different management consoles:
 ```bash
 kubectl --context kind-primary   -n confluent port-forward svc/controlcenter-ng 9021:9021 > /dev/null 2>&1 &
 kubectl --context kind-secondary -n confluent port-forward svc/controlcenter-ng 9022:9021 > /dev/null 2>&1 &
-kubectl --context kind-primary   -n confluent port-forward svc/flink-app-rest 8081:8081 > /dev/null 2>&1 &
 ```
 
 - Primary Control Center: http://localhost:9021
-- Primary Flink dashboard: http://localhost:8081
 - Secondary Control Center: http://localhost:9022
 - MinIO console: http://localhost:9001
 
@@ -290,6 +305,18 @@ Confirm with:
 
 The **fence state** section shows `primary=fenced   secondary=enabled`, and the secondary is still the
 sole active site. There is **no split-brain**, since the returning primary cannot write any shared resource.
+
+> 💡 **Re-establish the primary's UI port-forwards.** Stopping the primary node in
+> [Stage 3](#stage-3--outage--failover) broke the `kubectl port-forward` process that exposed its
+> Control Center, and the pods come back with fresh identities. Recreate them to
+> watch the recovered primary (the secondary's `9022` forward was unaffected):
+>
+> ```bash
+> pkill -f "kind-primary.*controlcenter-ng" 2>/dev/null
+> kubectl --context kind-primary -n confluent port-forward svc/controlcenter-ng 9021:9021 > /dev/null 2>&1 &
+> ```
+>
+> The primary Control Center is then back at http://localhost:9021.
 
 ### 5b · Reconcile the primary and catch it up
 

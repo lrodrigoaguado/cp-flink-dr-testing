@@ -69,6 +69,7 @@ fi
 if kind get clusters 2>/dev/null | grep -qx "$PRIMARY_CLUSTER"; then
   echo "kind cluster '$PRIMARY_CLUSTER' already exists"
 else
+  echo "creating kind cluster '$PRIMARY_CLUSTER' (node bootstrap runs quietly for ~1-2 min)…"
   kind create cluster --name "$PRIMARY_CLUSTER" --image "$KIND_NODE_IMAGE" --config "${REPO_DIR}/${PRIMARY_CLUSTER}/kind-${PRIMARY_CLUSTER}.yaml"
 fi
 docker network connect "$SHARED_NETWORK" "${PRIMARY_CLUSTER}-control-plane" 2>/dev/null \
@@ -80,6 +81,11 @@ if ! grep -qE "^[[:space:]]*127\.0\.0\.1[[:space:]]+${host}([[:space:]]|$)" /etc
   echo "127.0.0.1    ${host}" | sudo tee -a /etc/hosts >/dev/null \
     || echo "[ERROR] Could not edit /etc/hosts; add '127.0.0.1 ${host}' manually." >&2
 fi
+
+# Optional accelerator: if images were pre-cached (scripts/load_images.sh download),
+# side-load them now so the deploy below hits the local cache instead of the network.
+# No-op when the cache is empty; kept best-effort so it can never break the deploy.
+preload_cached_images "$PRIMARY_CLUSTER" || true
 
 echo ""
 echo ">>> Deploying Confluent Platform (CFK operator + KRaft + Kafka + Schema Registry)"

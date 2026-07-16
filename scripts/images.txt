@@ -1,0 +1,57 @@
+# ------------------------------------------------------------------------------
+# Container images for the CP Flink DR demo — consumed by scripts/load_images.sh.
+#
+# One image per line. Blank lines and lines starting with '#' are ignored.
+# Keep these in sync with versions.env and the primary/ + secondary/ manifests.
+#
+# Images ABOVE the "#@host-only" marker are pulled AND side-loaded into BOTH kind
+# clusters (they run as pods). Images BELOW it are only cached in the local Docker
+# engine — they run as docker-compose services (MinIO, Postgres) or are the kind
+# node image, so they are never loaded into a cluster.
+#
+# Not listed on purpose: flink-sql-runner-example:latest is BUILT locally by
+# build_flink_image() (imagePullPolicy: Never), so it cannot be pulled from a
+# registry and the deploy scripts already load it into each cluster.
+# ------------------------------------------------------------------------------
+
+# Confluent Platform — CFK-managed KRaft/Kafka, Schema Registry, Connect (CP 8.2.2)
+confluentinc/cp-server:8.2.2
+confluentinc/cp-schema-registry:8.2.2
+confluentinc/cp-server-connect:8.2.2
+
+# Control Center (next-gen) and its bundled Prometheus + Alertmanager
+confluentinc/cp-enterprise-control-center-next-gen:2.5.1
+confluentinc/cp-enterprise-prometheus:2.5.1
+confluentinc/cp-enterprise-alertmanager:2.5.1
+
+# Shared init container used by every CFK-managed component
+confluentinc/confluent-init-container:3.3.0
+
+# Confluent operators / managers (Helm-installed)
+confluentinc/confluent-operator:0.1718.10
+confluentinc/cp-flink-kubernetes-operator:1.14.0-cp1
+confluentinc/cp-cmf:2.3.1
+
+# cert-manager v1.20.2 — required by the Flink Kubernetes Operator
+quay.io/jetstack/cert-manager-controller:v1.20.2
+quay.io/jetstack/cert-manager-cainjector:v1.20.2
+quay.io/jetstack/cert-manager-webhook:v1.20.2
+
+# Utility image used by the periodic savepoint CronJob
+alpine/k8s:1.29.4
+
+#@host-only — cached in the local Docker engine only, NOT loaded into the clusters
+
+# Shared services started via general-services/docker-compose.yml
+minio/minio:RELEASE.2025-09-07T16-13-09Z
+minio/mc:RELEASE.2025-08-13T08-35-41Z
+postgres:16
+
+# kind node image ('kind create cluster' uses it; pre-pulling speeds cluster creation)
+kindest/node:v1.35.5
+
+# Flink runtime BASE image for the locally-built flink-sql-runner-example (see
+# flink-sql/flink-sql-runner-example/Dockerfile). Cached in the local Docker engine so
+# the first 'docker build' finds it locally instead of pulling ~1 GB. Keep in sync with
+# the Dockerfile FROM line and pom.xml flink.version.
+confluentinc/cp-flink:2.1.2-cp1-java17

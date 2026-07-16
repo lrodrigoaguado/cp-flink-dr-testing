@@ -15,7 +15,8 @@ spec:
   dataVolumeCapacity: 10Gi
   podTemplate:
     resources:
-      limits: {memory: 2048Mi, cpu: 600m}
+      # No CPU limit → C3 + embedded Prometheus/Alertmanager burst freely at boot.
+      limits: {memory: 2048Mi}
       requests: {memory: 1024Mi, cpu: 200m}
   dependencies:
     schemaRegistry:

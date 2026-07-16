@@ -62,6 +62,7 @@ fi
 if kind get clusters 2>/dev/null | grep -qx "$SECONDARY_CLUSTER"; then
   echo "kind cluster '$SECONDARY_CLUSTER' already exists"
 else
+  echo "creating kind cluster '$SECONDARY_CLUSTER' (node bootstrap runs quietly for ~1-2 min)…"
   kind create cluster --name "$SECONDARY_CLUSTER" --image "$KIND_NODE_IMAGE" --config "${REPO_DIR}/${SECONDARY_CLUSTER}/kind-${SECONDARY_CLUSTER}.yaml"
 fi
 docker network connect "$SHARED_NETWORK" "${SECONDARY_CLUSTER}-control-plane" 2>/dev/null \
@@ -73,6 +74,11 @@ if ! grep -qE "^[[:space:]]*127\.0\.0\.1[[:space:]]+${host}([[:space:]]|$)" /etc
   echo "127.0.0.1    ${host}" | sudo tee -a /etc/hosts >/dev/null \
     || echo "[ERROR] Could not edit /etc/hosts; add '127.0.0.1 ${host}' manually." >&2
 fi
+
+# Optional accelerator: if images were pre-cached (scripts/load_images.sh download),
+# side-load them now so the deploy below hits the local cache instead of the network.
+# No-op when the cache is empty; kept best-effort so it can never break the deploy.
+preload_cached_images "$SECONDARY_CLUSTER" || true
 
 echo ""
 echo ">>> Teaching each cluster to resolve the other (CoreDNS hosts entries)"
@@ -104,7 +110,9 @@ wait_all_ready "$SECONDARY_CTX" "$CONFLUENT_NS" 900s
 echo ""
 echo ">>> Deploying CP-Flink (Flink Operator + CMF) — CMF DORMANT until failover"
 # The job image is never in a registry (imagePullPolicy: Never), so a failed load is FATAL.
-docker image inspect flink-sql-runner-example:latest >/dev/null 2>&1 || build_flink_image
+# build_flink_image self-guards: it reuses an existing image and only rebuilds when
+# absent or when FORCE_FLINK_REBUILD=1 is set.
+build_flink_image
 echo "Loading flink-sql-runner-example:latest into kind cluster '$SECONDARY_CLUSTER'"
 if ! kind_load_retry flink-sql-runner-example:latest "$SECONDARY_CLUSTER"; then
   echo "[ERROR] could not load the built job image into '$SECONDARY_CLUSTER'" >&2

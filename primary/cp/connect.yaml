@@ -13,13 +13,14 @@ spec:
     init: confluentinc/confluent-init-container:3.3.0
   podTemplate:
     resources:
-      limits: {memory: 2048Mi, cpu: 1000m}
+      # No CPU limit → the plugin build + JVM startup burst freely on this host.
+      limits: {memory: 2048Mi}
       requests: {memory: 1024Mi, cpu: 300m}
     probe:
       liveness:
-        initialDelaySeconds: 300
+        initialDelaySeconds: 180        # was 300 — only a restart floor, safe to lower
       readiness:
-        initialDelaySeconds: 120
+        initialDelaySeconds: 30         # was 120 — a healthy Connect is marked Ready ~90s sooner
   build:
     type: onDemand
     onDemand:
