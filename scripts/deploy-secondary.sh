@@ -109,15 +109,12 @@ wait_all_ready "$SECONDARY_CTX" "$CONFLUENT_NS" 900s
 
 echo ""
 echo ">>> Deploying CP-Flink (Flink Operator + CMF) — CMF DORMANT until failover"
-# The job image is never in a registry (imagePullPolicy: Never), so a failed load is FATAL.
-# build_flink_image self-guards: it reuses an existing image and only rebuilds when
-# absent or when FORCE_FLINK_REBUILD=1 is set.
-build_flink_image
-echo "Loading flink-sql-runner-example:latest into kind cluster '$SECONDARY_CLUSTER'"
-if ! kind_load_retry flink-sql-runner-example:latest "$SECONDARY_CLUSTER"; then
-  echo "[ERROR] could not load the built job image into '$SECONDARY_CLUSTER'" >&2
-  exit 1
-fi
+# No custom Docker image to build/load any more (CMF 2.4 Artifact Management) --
+# the JAR was already built + uploaded once from the primary (shared Postgres
+# catalog + shared MinIO bucket mean the secondary already has it, same as it
+# already has every application/savepoint the primary authored). install_flink_stack
+# (below) preloads the STOCK $FLINK_RUNTIME_IMAGE that flink-application.yaml
+# references directly as its `image:`.
 # metadataSync=false so this CMF does NOT deploy the shared catalog's jobs on
 # startup; then scale it to 0 so exactly one CMF is ever live against the shared DB.
 install_flink_stack "$SECONDARY_CTX" false
@@ -131,11 +128,11 @@ echo ">>> Fencing the dormant secondary (standby stays inert until failover)"
 fence_site secondary
 # CMFRestClass is inert CFK config (just an endpoint) — safe to apply now; the
 # FlinkApplication CRD is applied only at FAILOVER, once this CMF is activated, so
-# we never double-write the shared catalog from both clusters.
+# we never double-write the shared catalog from both clusters. (No CronJob here any
+# more either — CMF 2.4's native savepointSchedule was already set on the shared
+# application record when the primary deployed it; the now-active site inherits it
+# the same way it inherits the rest of the catalog.)
 kubectl --context "$SECONDARY_CTX" apply -f "${REPO_DIR}/secondary/flink/cmf-rest-class.yaml"
-# The periodic-savepoint CronJob is installed now but no-ops while dormant; after a
-# failover it keeps this now-active cluster's recovery points fresh.
-kubectl --context "$SECONDARY_CTX" apply -f "${REPO_DIR}/secondary/flink/savepoint-cron.yaml"
 
 echo ""
 echo ">>> Establishing replication: Cluster Link (data) + Schema Link (schemas)"
@@ -160,7 +157,7 @@ echo "   - Flink Operator up, but CMF scaled to 0"
 echo "   - Kafka Connect running IDLE (datagen plugin pre-built) — no connector until failover"
 echo "   - A read-only MIRROR of 'events' (auto-created by the Cluster Link)"
 echo "   - WRITABLE 'event-aggregates' topic, pre-created for the job"
-echo "   - Control Center (port-forward 9022 → http://localhost:9022)"
+echo "   - Control Center (port-forward 9022 → http://localhost:9022) + the CMF UI (see README)"
 
 echo ""
 echo "Dormant standby armed."

@@ -110,22 +110,39 @@ kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/${PRIMARY_CLUSTER}/data/d
 
 echo ""
 echo ">>> Deploying CP-Flink (Flink Operator + CMF on shared Postgres) and the FlinkApplication"
-# The job image is never in a registry (imagePullPolicy: Never), so a failed load is FATAL.
-build_flink_image
-echo "Loading flink-sql-runner-example:latest into kind cluster '$PRIMARY_CLUSTER'"
-if ! kind_load_retry flink-sql-runner-example:latest "$PRIMARY_CLUSTER"; then
-  echo "[ERROR] could not load the built job image into '$PRIMARY_CLUSTER'" >&2
-  exit 1
-fi
+# Build the job JAR only -- no custom Docker image any more (CMF 2.4 Artifact
+# Management). install_flink_stack (below) preloads the STOCK $FLINK_RUNTIME_IMAGE
+# that flink-application.yaml references directly as its `image:`.
+build_flink_jar
 install_flink_stack "$PRIMARY_CTX" false                 # CMF active; metadataSync=false so it never AUTO-deploys the shared catalog's apps. The job is deployed explicitly below (kubectl apply), and this keeps failback fully controlled — a re-activated primary CMF will not auto-deploy a stale (secondary-authored) flink-app from the catalog.
 kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/cmf-rest-class.yaml"
 kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/flink-environment.yaml"
+# CFK reconciles the CR into a real CMF-side environment asynchronously -- wait
+# for it before hitting CMF's API, otherwise the artifact upload below can race
+# ahead and fail with a silent "environment not found".
+wait_for_cmf_environment "$PRIMARY_CTX" "flink-env" 60s
+
+# Upload the job JAR as a CMF-managed Artifact (cmf:// URI, referenced by
+# flink-application.yaml's job.jarURI below) BEFORE the FlinkApplication that
+# references it. Only ever done here (primary): the artifact's metadata lives in
+# the shared Postgres catalog and its bytes in the shared MinIO bucket, both
+# already shared across sites by this demo's design -- secondary "already knows"
+# it the same way it already knows every application/savepoint the primary authors.
+JAR="$(ls "${REPO_DIR}"/flink-sql/flink-sql-runner-example/target/flink-sql-runner-example-*.jar | head -1)"
+upload_flink_artifact "$PRIMARY_CTX" "flink-env" "dr-job.jar" "$JAR" >/dev/null
+echo "   uploaded $JAR to CMF as cmf://flink-env/dr-job.jar"
+
 kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/flink-application.yaml"
 wait_all_ready "$PRIMARY_CTX" "$CONFLUENT_NS" 600s
 
 echo ""
-echo ">>> Scheduling automatic savepoints (periodic recovery points)"
-kubectl --context "$PRIMARY_CTX" apply -f "${REPO_DIR}/primary/flink/savepoint-cron.yaml"
+echo ">>> Scheduling automatic savepoints (CMF 2.4 native Periodic Savepoints)"
+# Not applied via the FlinkApplication CRD/kubectl -- the currently-published CFK
+# CRD does not (yet) know spec.savepointSchedule (strict decoding rejects it
+# outright). CMF's own REST API already supports it, so this layers it onto the
+# application CFK just created, directly through CMF instead (see lib.sh).
+apply_savepoint_schedule "$PRIMARY_CTX" "flink-env" "flink-app" "0 */5 * * * *" 10 >/dev/null
+echo "   savepointSchedule set: every 5 minutes, keepLast=10"
 
 echo ""
 echo ">>> Deploying Control Center (after CMF, so it detects Flink)"
@@ -140,8 +157,8 @@ echo "   - KRaft + 1 Kafka broker + Schema Registry (plaintext)"
 echo "   - Kafka Connect + Datagen → producing Avro 'events'"
 echo "   - Flink Operator + CMF (active, on the SHARED Postgres) + the FlinkApplication:"
 echo "       per-user running COUNT + SUM → 'event-aggregates'"
-echo "   - A CronJob taking periodic savepoints into shared MinIO"
-echo "   - Control Center (port-forward 9021 → http://localhost:9021)"
+echo "   - CMF native Periodic Savepoints taking recovery points into shared MinIO (every 5 min)"
+echo "   - Control Center (port-forward 9021 → http://localhost:9021) + the CMF UI (see README)"
 
 echo ""
 echo "Primary is live: job running, catalog in Postgres, savepoints to MinIO."

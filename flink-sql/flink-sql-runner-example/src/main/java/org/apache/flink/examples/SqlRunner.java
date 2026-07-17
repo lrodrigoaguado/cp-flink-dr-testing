@@ -26,6 +26,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -53,7 +57,7 @@ public class SqlRunner {
         if (args.length != 1) {
             throw new Exception("Exactly one argument is expected.");
         }
-        String script = FileUtils.readFileUtf8(new File(args[0]));
+        String script = readScript(args[0]);
         List<String> statements = parseStatements(script);
 
         TableEnvironment tableEnv = TableEnvironment.create(new Configuration());
@@ -81,6 +85,23 @@ public class SqlRunner {
 
         if (hasInserts) {
             statementSet.execute();
+        }
+    }
+
+    // args[0] may be a filesystem path (local runs) or a classpath resource inside
+    // this JAR (cmf:// artifact deployments, where the JAR is fetched straight from
+    // object storage and there is no custom image filesystem to lay the script into).
+    private static String readScript(String path) throws IOException {
+        File file = new File(path);
+        if (file.exists()) {
+            return FileUtils.readFileUtf8(file);
+        }
+        try (InputStream in = SqlRunner.class.getClassLoader().getResourceAsStream(path)) {
+            if (in == null) {
+                throw new FileNotFoundException(
+                        "SQL script not found on filesystem or classpath: " + path);
+            }
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
 

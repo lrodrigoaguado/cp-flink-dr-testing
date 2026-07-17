@@ -40,13 +40,13 @@ else
   echo "   ✅ secondary has 'events-value' (schema id=$s_sid)."
 fi
 
-# STEP 2 — recovery point (read from the SHARED CMF catalog).
+# STEP 2 — recovery point (read via the CMF REST API).
 echo ""
-echo "STEP 2: Establish the recovery point (from the shared CMF catalog)"
-# The shared catalog is the load-bearing bit: read the job's latest savepoint from
-# the SAME Postgres the primary wrote to. CMF does NOT auto-resume a job cross-cluster,
+echo "STEP 2: Establish the recovery point (from CMF's savepoint catalog)"
+# Read the job's latest COMPLETED savepoint from the primary's CMF (still active/
+# reachable at this point, pre-outage). CMF does NOT auto-resume a job cross-cluster,
 # so the secondary restores from this explicit pointer.
-SP_APP="$(latest_savepoint_path flink-app || true)"
+SP_APP="$(latest_savepoint_path "$PRIMARY_CTX" flink-app || true)"
 echo "   flink-app recovery savepoint: ${SP_APP:-<none — will start fresh>}"
 if [[ -z "$SP_APP" ]]; then
   echo "   ⚠️  no flink-app savepoint in the catalog yet; the job would start without state."

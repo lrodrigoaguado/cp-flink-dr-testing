@@ -49,10 +49,6 @@ echo "=================================================================="
 echo "  DR FAILOVER · Phase 2/3 — Fence, take over, resume"
 echo "=================================================================="
 
-# Recovery savepoint — re-read from the shared catalog (idempotent; the same row
-# primary-status-checkpoint.sh reported).
-SP_APP="$(latest_savepoint_path flink-app || true)"
-
 # STEP 1 — fence the primary at the shared-services layer (disaster-proof).
 echo ""
 echo "STEP 1: FENCE the primary at the shared-services layer (single active writer — holds even if it returns)"
@@ -104,6 +100,16 @@ unfence_site secondary        # the secondary's CMF (Postgres) + Flink (MinIO) n
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" scale deployment "$CMF_DEPLOYMENT" --replicas=1 >/dev/null \
   && echo "[$SECONDARY_CTX] CMF scaled to 1 replica(s)"
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" rollout status "deployment/$CMF_DEPLOYMENT" --timeout=300s || true
+
+# Recovery savepoint — read via the secondary's CMF REST API, now that it is up.
+# Deliberately NOT read from the primary's CMF (which would be the intuitive place to
+# look, since it authored the savepoint): in a real outage the primary cluster is
+# actually down (docker stop primary-control-plane), so its CMF is not reachable at
+# all, not merely fenced. The secondary's CMF shares the exact same Postgres catalog,
+# so once it is active it reports the identical savepoint history the primary would
+# have -- this is the same "no metadata replication needed" property the README
+# describes for the shared catalog generally.
+SP_APP="$(latest_savepoint_path "$SECONDARY_CTX" flink-app || true)"
 
 # STEP 4 — resume the FlinkApplication on the secondary, restoring from the catalog savepoint.
 echo ""
