@@ -9,9 +9,10 @@
 # engine — they run as docker-compose services (MinIO, Postgres) or are the kind
 # node image, so they are never loaded into a cluster.
 #
-# Not listed on purpose: flink-sql-runner-example:latest is BUILT locally by
-# build_flink_image() (imagePullPolicy: Never), so it cannot be pulled from a
-# registry and the deploy scripts already load it into each cluster.
+# The Flink job's JAR is uploaded to CMF as a managed Artifact (cmf:// URI, CMF 2.4
+# Artifact Management) rather than baked into a custom-built image, so the
+# FlinkApplication's `image:` is the stock confluentinc/cp-flink tag below — no
+# locally-built image to list here any more.
 # ------------------------------------------------------------------------------
 
 # Confluent Platform — CFK-managed KRaft/Kafka, Schema Registry, Connect (CP 8.2.2)
@@ -29,16 +30,19 @@ confluentinc/confluent-init-container:3.3.0
 
 # Confluent operators / managers (Helm-installed)
 confluentinc/confluent-operator:0.1718.10
-confluentinc/cp-flink-kubernetes-operator:1.14.0-cp1
-confluentinc/cp-cmf:2.3.1
+confluentinc/cp-flink-kubernetes-operator:1.15.0-cp2
+confluentinc/cp-cmf:2.4.0
 
 # cert-manager v1.20.2 — required by the Flink Kubernetes Operator
 quay.io/jetstack/cert-manager-controller:v1.20.2
 quay.io/jetstack/cert-manager-cainjector:v1.20.2
 quay.io/jetstack/cert-manager-webhook:v1.20.2
 
-# Utility image used by the periodic savepoint CronJob
-alpine/k8s:1.29.4
+# Flink job RUNTIME image — used directly as the FlinkApplication's `image:` on both
+# sites (see versions.env FLINK_RUNTIME_IMAGE). Must be side-loaded into BOTH kind
+# clusters like the operator/CMF images above it, since it now runs the JobManager/
+# TaskManager pods directly (no more custom-built derived image to load instead).
+confluentinc/cp-flink:2.1.2-cp1-java21
 
 #@host-only — cached in the local Docker engine only, NOT loaded into the clusters
 
@@ -49,9 +53,3 @@ postgres:16
 
 # kind node image ('kind create cluster' uses it; pre-pulling speeds cluster creation)
 kindest/node:v1.35.5
-
-# Flink runtime BASE image for the locally-built flink-sql-runner-example (see
-# flink-sql/flink-sql-runner-example/Dockerfile). Cached in the local Docker engine so
-# the first 'docker build' finds it locally instead of pulling ~1 GB. Keep in sync with
-# the Dockerfile FROM line and pom.xml flink.version.
-confluentinc/cp-flink:2.1.2-cp1-java21

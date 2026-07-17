@@ -102,21 +102,32 @@ preload_cached_images() {
   return 0
 }
 
-# Build the shared Flink SQL job image (mvn package + docker build). Done in a
-# subshell so the "cd" does not leak back to the caller.
-build_flink_image() {
-  # Skip the heavy mvn + docker build when the image is already present -- unless the
-  # caller forces a rebuild with FORCE_FLINK_REBUILD=1 (e.g. after changing dr-job.sql
-  # or the job source). Re-running a deploy therefore reuses the existing image.
-  if [[ "${FORCE_FLINK_REBUILD:-0}" != "1" ]] && docker image inspect flink-sql-runner-example:latest >/dev/null 2>&1; then
-    echo "Flink SQL runner image already present -- skipping build (set FORCE_FLINK_REBUILD=1 to rebuild)"
+# Build the Flink SQL job JAR (mvn package only). Done in a subshell so the "cd"
+# does not leak back to the caller. No more docker build/kind load here: the
+# FlinkApplication runs the STOCK $FLINK_RUNTIME_IMAGE directly (preloaded by
+# install_flink_stack()) and the JAR itself is uploaded to CMF as a managed
+# Artifact (upload_flink_artifact, cmf:// URI) instead of being baked into a
+# custom-built image (CMF 2.4 Artifact Management).
+build_flink_jar() {
+  # Skip the heavy mvn build when the JAR already exists -- unless the caller forces
+  # a rebuild with FORCE_FLINK_REBUILD=1 (e.g. after changing dr-job.sql or the job
+  # source). Re-running a deploy therefore reuses the existing JAR.
+  local jar
+  jar=$(ls "${REPO_DIR}"/flink-sql/flink-sql-runner-example/target/flink-sql-runner-example-*.jar 2>/dev/null | head -1)
+  if [[ "${FORCE_FLINK_REBUILD:-0}" != "1" && -n "$jar" ]]; then
+    echo "Flink SQL runner JAR already present ($jar) -- skipping build (set FORCE_FLINK_REBUILD=1 to rebuild)"
     return 0
   fi
-  echo "Building Flink SQL runner image"
+  echo "Building Flink SQL runner JAR"
   (
     cd "${REPO_DIR}/flink-sql/flink-sql-runner-example" || exit 1
-    mvn -q package -DskipTests || exit 1        # no 'clean' -> incremental, faster rebuilds
-    DOCKER_BUILDKIT=1 docker build . -t flink-sql-runner-example:latest || exit 1
+    # -s .mvn/settings.xml: on machines whose global ~/.m2/settings.xml mirrors
+    # Maven Central through an internal (e.g. Confluent CodeArtifact) proxy, an
+    # expired/unauthorized mirror token 401s plugin resolution (confirmed while
+    # implementing this). This project-local, empty settings file has no such
+    # mirror, so passing it explicitly resolves straight from Maven Central
+    # instead -- harmless on machines without that global mirror.
+    mvn -q -s .mvn/settings.xml package -DskipTests || exit 1   # no 'clean' -> incremental, faster rebuilds
   ) || return 1
 }
 
@@ -142,6 +153,20 @@ install_flink_stack() {
     secondary) db_user="$CMF_DB_USER_SECONDARY"; db_pw="$CMF_DB_PW_SECONDARY";;
     *)         db_user="$CMF_DB_USER";           db_pw="$CMF_DB_PASSWORD";;
   esac
+
+  # Per-site MinIO identity, reused for CMF's Artifact Management object-storage
+  # credential (see the helm install below) — the SAME identity already used for
+  # checkpoints/savepoints (primary|secondary/flink/flink-application.yaml). This is
+  # deliberate: it means artifact storage is fenced exactly like checkpoint/savepoint
+  # storage (a fenced site's CMF can't read or write artifacts either), with no new
+  # MinIO user/policy needed. Falls back to root creds outside primary/secondary.
+  local artifact_key artifact_secret
+  local _MU _MP _CU
+  if _site_ids "$cluster" 2>/dev/null; then
+    artifact_key="$_MU"; artifact_secret="$_MP"
+  else
+    artifact_key="minioadmin"; artifact_secret="minioadmin"
+  fi
 
   # This CMF must be able to connect to install/verify the catalog, so make sure
   # this site's identity is ENABLED here (idempotent; keeps a re-run working even
@@ -185,12 +210,15 @@ install_flink_stack() {
     sleep 4
   done
 
-  # Pre-load the operator + CMF images into the kind node (in-cluster pulls are
-  # flaky on Docker Desktop). Non-fatal: if the side-load fails the kubelet pulls
-  # the correct single-arch image from the registry itself.
-  echo "[$ctx] Pre-loading the Flink operator + CMF images"
+  # Pre-load the operator + CMF + Flink runtime images into the kind node (in-cluster
+  # pulls are flaky on Docker Desktop). Non-fatal: if the side-load fails the kubelet
+  # pulls the correct single-arch image from the registry itself. FLINK_RUNTIME_IMAGE
+  # is included here (not just kind_load_retry'd ad hoc from the job image build,
+  # since there is no more custom-built job image) — it is now the FlinkApplication's
+  # `image:` directly (see primary|secondary/flink/flink-application.yaml).
+  echo "[$ctx] Pre-loading the Flink operator + CMF + Flink runtime images"
   local image
-  for image in "$FLINK_OPERATOR_IMAGE" "$CMF_IMAGE"; do
+  for image in "$FLINK_OPERATOR_IMAGE" "$CMF_IMAGE" "$FLINK_RUNTIME_IMAGE"; do
     docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image" >/dev/null 2>&1 || true
     if kind_load_retry "$image" "$cluster"; then
       echo "   preloaded $image into '$cluster'"
@@ -215,6 +243,17 @@ install_flink_stack() {
     --from-literal=key="$CMF_ENCRYPTION_KEY" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
 
   echo "[$ctx] Installing CMF ${CMF_VERSION} on shared Postgres (${POSTGRES_JDBC_HOST}:${POSTGRES_PORT}/${CMF_DB_NAME} as '${db_user}', metadataSync=${metadata_sync})"
+  # Artifact Management (CMF 2.4): the Flink job JAR is uploaded to CMF as a managed
+  # artifact (upload_flink_artifact, cmf:// URI) instead of being baked into a custom
+  # Docker image. Backed by the SAME shared MinIO bucket ("flink") already used for
+  # checkpoints/savepoints, under a new "cmf-artifacts/" prefix -- no new bucket.
+  # Credentials passed directly (not via a Kubernetes Secret) to match the existing
+  # convention already used for the identical MinIO credential in
+  # primary|secondary/flink/flink-application.yaml's s3.access-key/s3.secret-key --
+  # this is a plaintext-by-design demo (see README's "not for production" callout),
+  # so a second, inconsistent credential-handling pattern here would add complexity
+  # without adding real protection. (The chart's own values.yaml recommends a
+  # Secret+extraEnv indirection for production use -- not adopted here for that reason.)
   helm --kube-context "$ctx" upgrade --install cmf confluentinc/confluent-manager-for-apache-flink \
     --version "$CMF_VERSION" --namespace "$CONFLUENT_NS" \
     --set cmf.k8s.metadataSync="$metadata_sync" \
@@ -228,7 +267,13 @@ install_flink_stack() {
     --set cmf.database.jdbc.password.kubernetesSecretProperty=password \
     --set encryption.enabled=true \
     --set encryption.key.kubernetesSecretName=cmf-enc \
-    --set encryption.key.kubernetesSecretProperty=key >/dev/null
+    --set encryption.key.kubernetesSecretProperty=key \
+    --set cmf.artifacts.enabled=true \
+    --set cmf.artifacts.basePath="s3://flink/cmf-artifacts" \
+    --set-string cmf.artifacts.configuration."fs\.s3a\.endpoint"="$MINIO_S3_ENDPOINT" \
+    --set-string cmf.artifacts.configuration."fs\.s3a\.path\.style\.access"="true" \
+    --set-string cmf.artifacts.configuration."fs\.s3a\.access\.key"="$artifact_key" \
+    --set-string cmf.artifacts.configuration."fs\.s3a\.secret\.key"="$artifact_secret" >/dev/null
 
   wait_all_ready "$ctx" "$CONFLUENT_NS" 600s
 }
@@ -301,15 +346,139 @@ schema_latest() {
     "curl -s localhost:8081/subjects/'$subject'/versions/latest 2>/dev/null" 2>/dev/null
 }
 
-# Latest COMPLETED savepoint path for a job, read from the SHARED CMF catalog
-# (Postgres). This is the load-bearing role of the shared metadata DB at failover:
-# the secondary reads each job's recovery point from the SAME catalog the (now-dead)
-# primary wrote to -- no cross-cluster copy, because they share one database.
+# cmf_curl "<ctx>" "<method>" "<path>" [curl-args...] -> proxies one request to
+# CMF's REST API via a throwaway port-forward (CMF's Service is ClusterIP-only,
+# reachable at cmf-service:80 from inside the cluster -- see cmf-rest-class.yaml).
+# NOT safe for concurrent callers (one port-forward at a time) -- this demo's
+# scripts only ever call it sequentially, which is fine.
+cmf_curl() {
+  local ctx="$1" method="$2" path="$3"; shift 3
+  local local_port=$((18000 + RANDOM % 1000))
+  kubectl --context "$ctx" -n "$CONFLUENT_NS" port-forward "svc/cmf-service" "${local_port}:80" \
+    >/tmp/cmf-port-forward.log 2>&1 &
+  local pf_pid=$!
+  # Clean the port-forward up explicitly at every return path below -- deliberately
+  # NOT via `trap ... RETURN`. On macOS's bash 3.2, a RETURN trap whose `wait` exits
+  # non-zero (it always does here: we SIGTERM the port-forward, so `wait` reports
+  # 143) combines with `set -e` and this function being called under `if ! cmf_curl`
+  # (see upload_flink_artifact) to SILENTLY kill the whole script -- the deploy just
+  # stops after the CMF step with no error. Explicit `kill`/`wait` guarded with
+  # `|| true`, plus an explicit `return "$rc"`, sidesteps that bash bug entirely.
+  local ready=false _
+  for _ in $(seq 1 60); do   # up to 30s -- CMF's Spring Boot startup can be slow on a cold pod
+    curl -sf "http://localhost:${local_port}/cmf/api/v1/environments" >/dev/null 2>&1 && { ready=true; break; }
+    sleep 0.5
+  done
+  local rc=0
+  if [[ "$ready" != true ]]; then
+    echo "[ERROR] cmf-service not reachable via port-forward on $ctx after 30s" >&2
+    rc=1
+  else
+    # `|| rc=$?` captures curl's real exit status without tripping `set -e`, so a
+    # failing request (e.g. the 409 that upload_flink_artifact expects and handles)
+    # is reported to the caller rather than aborting the script.
+    curl -sf -X "$method" "http://localhost:${local_port}${path}" "$@" || rc=$?
+  fi
+  kill "$pf_pid" >/dev/null 2>&1 || true
+  wait "$pf_pid" 2>/dev/null || true
+  return "$rc"
+}
+
+# wait_for_cmf_environment "<ctx>" "<environment>" [timeout]
+# `kubectl apply` on a FlinkEnvironment CR returns as soon as the CR is stored --
+# CFK's controller then reconciles it into a real CMF-side environment
+# asynchronously (confirmed against a live CMF 2.4 instance: this can take ~10s).
+# Callers that hit the CMF REST API right after applying the CR (e.g.
+# upload_flink_artifact) can race ahead of that reconciliation and get a silent
+# "environment not found" failure. This polls the CR's own status until CFK
+# reports the environment as synced.
+wait_for_cmf_environment() {
+  local ctx="$1" env="$2" timeout="${3:-60s}"
+  local secs="${timeout%s}"
+  local start
+  start=$(date +%s)
+  local status
+  while true; do
+    status=$(kubectl --context "$ctx" -n "$CONFLUENT_NS" get flinkenvironment "$env" \
+      -o jsonpath='{.status.cmfSync.status}' 2>/dev/null || true)
+    [[ "$status" == "Created" ]] && return 0
+    if (( $(date +%s) - start > secs )); then
+      echo "[ERROR] [$ctx] FlinkEnvironment '$env' not synced to CMF after ${timeout} (status: '${status:-unknown}')" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+
+# upload_flink_artifact "<ctx>" "<environment>" "<artifact-name>" "<jar-path>"
+# Idempotent: tries POST (create) first; on failure (already exists -> 409,
+# confirmed against a live CMF 2.4 instance) falls back to PUT (new version of an
+# existing artifact -- CMF itself dedupes identical content, so a re-run of a deploy
+# script is a safe no-op, not a growing pile of versions). Multipart shape (the
+# "artifact" part is a full apiVersion/kind/metadata/spec envelope, NOT a bare
+# {"name": ...} object) confirmed against a live CMF 2.4.0 instance.
+upload_flink_artifact() {
+  local ctx="$1" env="$2" name="$3" jar="$4"
+  local envelope="{\"apiVersion\":\"cmf.confluent.io/v1\",\"kind\":\"Artifact\",\"metadata\":{\"name\":\"${name}\"},\"spec\":{}}"
+  if ! cmf_curl "$ctx" POST "/cmf/api/v1/environments/${env}/artifacts" \
+        -F "artifact=${envelope};type=application/json" \
+        -F "file=@${jar};type=application/java-archive" >/dev/null; then
+    cmf_curl "$ctx" PUT "/cmf/api/v1/environments/${env}/artifacts/${name}" \
+      -F "artifact=${envelope};type=application/json" \
+      -F "file=@${jar};type=application/java-archive"
+  fi
+}
+
+# apply_savepoint_schedule "<ctx>" "<environment>" "<app-name>" "<cron>" "<keep-last>"
+# Layers CMF 2.4's native Periodic Savepoints (spec.savepointSchedule) onto an
+# application already created via CFK's FlinkApplication CRD -- NOT done via that
+# CRD/kubectl, because the currently-published CFK CRD (confirmed against the
+# actual CRD schema) uses strict decoding and does not yet know this field
+# (`kubectl apply` outright fails with "strict decoding error: unknown field
+# spec.savepointSchedule"). CMF's own REST API model already supports it (confirmed
+# against a live CMF 2.4.0 instance), so this sets it directly there instead --
+# get-merge-POST, stripping the server-managed status/metadata so the write can't
+# clobber anything CFK itself set. The applications endpoint has no PUT/PATCH
+# (both confirmed 405 "not supported" against a live instance) -- POSTing to the
+# *collection* endpoint (not /applications/{name}) with an existing metadata.name is
+# the confirmed upsert path, and it only updates CMF's record (verified: the
+# already-running Flink job kept its same jobId/RUNNING state -- no restart).
+apply_savepoint_schedule() {
+  local ctx="$1" env="$2" app="$3" cron="$4" keep_last="${5:-10}"
+  local current merged
+  current=$(cmf_curl "$ctx" GET "/cmf/api/v1/environments/${env}/applications/${app}") || return 1
+  merged=$(jq --arg cron "$cron" --argjson keep "$keep_last" '{
+      apiVersion, kind,
+      metadata: {name: .metadata.name},
+      spec: (.spec + {savepointSchedule: {
+        cronExpression: $cron,
+        timezone: "UTC",
+        paused: false,
+        catchUpOnRestart: true,
+        retention: {keepLast: $keep}
+      }})
+    }' <<<"$current") || return 1
+  cmf_curl "$ctx" POST "/cmf/api/v1/environments/${env}/applications" \
+    -H 'Content-Type: application/json' --data "$merged"
+}
+
+# Latest COMPLETED savepoint path for a job, via CMF's REST API (was: raw SQL
+# against CMF's internal Postgres `savepoint` table -- undocumented, fragile across
+# CMF versions; this is the documented, versioned contract instead). Needs an
+# explicit ctx now (unlike the old DB-direct version): it hits whichever site's CMF
+# is currently reachable (replica=1), not the always-up shared Postgres directly.
+# Sorts by status.triggerTimestamp (confirmed exact field name against a live
+# instance -- NOT "triggerTime", the plausible-sounding guess this originally
+# shipped with and which silently matched nothing, always returning empty).
+#   $1 = context (whichever site's CMF is currently active/reachable)
+#   $2 = resource name (the FlinkApplication, e.g. "flink-app")
 latest_savepoint_path() {
-  local resource="$1"
-  docker exec postgres psql -U "$CMF_DB_USER" -d "$CMF_DB_NAME" -tAc \
-    "select path from savepoint where resource_name='$resource' and state='COMPLETED' \
-       and path is not null and path <> '' order by creation_time desc limit 1;" 2>/dev/null \
+  local ctx="$1" resource="$2"
+  cmf_curl "$ctx" GET "/cmf/api/v1/environments/flink-env/applications/${resource}/savepoints" \
+    | jq -r '[(.items // .)[] | select(.status.state=="COMPLETED")]
+             | sort_by(.status.triggerTimestamp)
+             | last
+             | .status.path // empty' 2>/dev/null \
     | tr -d '[:space:]'
 }
 
@@ -379,11 +548,11 @@ sample_upsert_rows() {
 # catalog (Postgres). Host tooling keeps using root minioadmin + the local-socket
 # 'cmf' superuser, so status/orchestration are unaffected by a fence.
 
-# Map "primary|secondary" → its MinIO user + Postgres role.
-_site_ids() {   # sets globals _MU (minio user) and _CU (cmf db role)
+# Map "primary|secondary" → its MinIO user/password + Postgres role.
+_site_ids() {   # sets globals _MU (minio user), _MP (minio password), _CU (cmf db role)
   case "$1" in
-    primary)   _MU="$MINIO_USER_PRIMARY";   _CU="$CMF_DB_USER_PRIMARY";;
-    secondary) _MU="$MINIO_USER_SECONDARY"; _CU="$CMF_DB_USER_SECONDARY";;
+    primary)   _MU="$MINIO_USER_PRIMARY";   _MP="$MINIO_PW_PRIMARY";   _CU="$CMF_DB_USER_PRIMARY";;
+    secondary) _MU="$MINIO_USER_SECONDARY"; _MP="$MINIO_PW_SECONDARY"; _CU="$CMF_DB_USER_SECONDARY";;
     *) echo "[ERROR] unknown site '$1' (expected primary|secondary)" >&2; return 1;;
   esac
 }

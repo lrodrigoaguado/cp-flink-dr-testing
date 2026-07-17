@@ -56,14 +56,17 @@ echo "STEP 2: STOP the secondary — stop its datagen, then take a FINAL savepoi
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" delete connector datagen-events --ignore-not-found >/dev/null 2>&1
 echo "   producer stopped; letting the job drain the last records..."
 sleep 15
-before_sp="$(latest_savepoint_path flink-app)"
+before_sp="$(latest_savepoint_path "$SECONDARY_CTX" flink-app)"
 NONCE=$(date +%s)
 kubectl --context "$SECONDARY_CTX" -n "$CONFLUENT_NS" patch flinkapplication flink-app --type merge \
   -p "{\"spec\":{\"job\":{\"savepointTriggerNonce\":$NONCE}}}" >/dev/null 2>&1 \
   && echo "   final savepoint triggered (nonce=$NONCE); waiting for it in the shared catalog..."
 SP_APP=""
+# Each latest_savepoint_path call opens its own short-lived port-forward (cmf_curl) --
+# a bit more overhead per iteration than the old direct-DB read, but negligible next
+# to the 5s poll interval and the real time a savepoint itself takes to complete.
 for _ in $(seq 1 60); do
-  cur="$(latest_savepoint_path flink-app)"
+  cur="$(latest_savepoint_path "$SECONDARY_CTX" flink-app)"
   if [[ -n "$cur" && "$cur" != "$before_sp" ]]; then SP_APP="$cur"; break; fi
   sleep 5
 done

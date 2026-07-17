@@ -5,9 +5,21 @@ metadata:
   namespace: confluent
 spec:
   flinkEnvironment: flink-env
-  image: flink-sql-runner-example
-  imagePullPolicy: Never            # image is side-loaded into kind, never pulled
+  image: confluentinc/cp-flink:2.1.2-cp1-java21   # stock image (see versions.env FLINK_RUNTIME_IMAGE) — no
+  imagePullPolicy: IfNotPresent      # more custom-built job image; the JAR is a CMF-managed Artifact (job.jarURI below)
   flinkVersion: v2_1
+  podTemplate:
+    spec:
+      containers:
+        - name: flink-main-container
+          env:
+            # Enables the bundled S3 filesystem plugin at container start (the stock
+            # image ships it under /opt/flink/opt/, not auto-loaded) — replaces the
+            # custom Dockerfile's `cp .../flink-s3-fs-hadoop-*.jar` step. Needed for
+            # every s3a:// path below (checkpoints/savepoints/HA) AND for the Flink
+            # cluster to fetch the cmf:// artifact JAR itself.
+            - name: ENABLE_BUILT_IN_PLUGINS
+              value: "flink-s3-fs-hadoop-2.1.2-cp1.jar"
   flinkConfiguration:
     taskmanager.numberOfTaskSlots: "2"
     taskmanager.memory.process.size: "2048m"
@@ -43,9 +55,9 @@ spec:
       cpu: 2000m          # req==lim (operator-set); more CPU for job startup + throughput
     replicas: 1
   job:
-    jarURI: local:///opt/flink/usrlib/sql-runner.jar
+    jarURI: cmf://flink-env/dr-job.jar    # CMF-managed Artifact (uploaded by scripts/deploy-primary.sh); see docs/cmf2.4-upgrade.md
     args:
-      - "/opt/flink/usrlib/sql-scripts/dr-job.sql"
+      - "sql-scripts/dr-job.sql"          # classpath-relative now (bundled inside the JAR, not laid into a custom image)
     state: running
     parallelism: 2
     upgradeMode: savepoint
