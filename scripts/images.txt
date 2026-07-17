@@ -54,4 +54,4 @@ kindest/node:v1.35.5
 # flink-sql/flink-sql-runner-example/Dockerfile). Cached in the local Docker engine so
 # the first 'docker build' finds it locally instead of pulling ~1 GB. Keep in sync with
 # the Dockerfile FROM line and pom.xml flink.version.
-confluentinc/cp-flink:2.1.2-cp1-java17
+confluentinc/cp-flink:2.1.2-cp1-java21
