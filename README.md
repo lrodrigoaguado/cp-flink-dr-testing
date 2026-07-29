@@ -363,13 +363,18 @@ sole active site. There is **no split-brain**, since the returning primary canno
 
 > 💡 **Re-establish the primary's UI port-forwards.** Stopping the primary node in
 > [Stage 3](#stage-3--outage--failover) broke the `kubectl port-forward` processes that exposed its
-> Control Center and CMF UI, and the pods come back with fresh identities. First wait for the primary's
-> pods to be ready again, then recreate the forwards (the secondary's `9022`/`9081` forwards were unaffected):
+> Control Center and CMF UI, and the pods come back with fresh identities. Wait only for the
+> Kafka-stack pods (the ones that need no shared-service credentials), then recreate the forwards.
+> The CMF and Flink pods are **intentionally** in CrashLoopBackOff at this point — the primary is
+> still fenced, so they cannot reach MinIO or Postgres. They will recover automatically once the
+> fence is lifted in [Stage 5c](#5c--cut-over-to-the-primary). The secondary's `9022`/`9081` forwards
+> were unaffected:
 >
 > ```bash
 > pkill -f "kind-primary.*controlcenter-ng" 2>/dev/null
 > pkill -f "kind-primary.*cmf-service" 2>/dev/null
-> kubectl --context kind-primary -n confluent wait --for=condition=Ready pods --all --timeout=180s
+> kubectl --context kind-primary -n confluent wait --for=condition=Ready pod \
+>   -l confluent-platform=true --timeout=180s
 > kubectl --context kind-primary -n confluent port-forward svc/controlcenter-ng 9021:9021 > /dev/null 2>&1 &
 > kubectl --context kind-primary -n confluent port-forward svc/cmf-service      9080:80   > /dev/null 2>&1 &
 > ```
